@@ -1,0 +1,112 @@
+{
+  "name": "liebreich-zeroci",
+  "displayName": "ZeroCI — Offline GitHub Actions, Dockerfile & Compose Security",
+  "description": "100% offline, zero-egress, zero-binary CI/CD supply-chain auditor: 26 rules for GitHub Actions, Dockerfiles & Compose, 3 one-click quick-fixes, DAG Studio & SARIF 2.1.0.",
+  "version": "1.0.0",
+  "publisher": "liebreich-software",
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "icon": "marketplace/icon-256x256.png",
+  "homepage": "https://liebreichsoftware.com/",
+  "bugs": {
+    "url": "https://liebreichsoftware.com/"
+  },
+  "scripts": {
+    "check": "node --check src/extension.js && node --check src/webview/panelHtml.js && node --check src/core/scanner.js && node --check src/core/quickFix.js && node --check src/core/rulesGha.js && node --check src/core/rulesDocker.js && node --check src/core/rulesCompose.js",
+    "test": "node --test ../tests/zeroci.test.js"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Other",
+    "Debuggers",
+    "Visualization"
+  ],
+  "keywords": [
+    "github actions",
+    "dockerfile",
+    "docker compose",
+    "ci/cd",
+    "security",
+    "sarif",
+    "supply chain",
+    "zizmor",
+    "hadolint",
+    "offline",
+    "zero egress"
+  ],
+  "activationEvents": [
+    "workspaceContains:.github/workflows/*",
+    "workspaceContains:**/Dockerfile*",
+    "workspaceContains:**/*compose*.yml",
+    "workspaceContains:**/*compose*.yaml",
+    "onCommand:zeroci.openStudio",
+    "onCommand:zeroci.scanWorkspace",
+    "onCommand:zeroci.exportSarif",
+    "onCommand:zeroci.exportJson",
+    "onCommand:zeroci.exportMarkdown",
+    "onCommand:zeroci.exportHtml",
+    "onCommand:zeroci.setLicense",
+    "onCommand:zeroci.clearLicense"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "zeroci.openStudio",
+        "title": "ZeroCI: Open Security Studio & DAG"
+      },
+      {
+        "command": "zeroci.scanWorkspace",
+        "title": "ZeroCI: Rescan CI/CD & Container Files"
+      },
+      {
+        "command": "zeroci.exportSarif",
+        "title": "ZeroCI: Export SARIF 2.1.0 Report"
+      },
+      {
+        "command": "zeroci.exportJson",
+        "title": "ZeroCI: Export JSON Evidence Manifest"
+      },
+      {
+        "command": "zeroci.exportMarkdown",
+        "title": "ZeroCI: Export Markdown Audit Report"
+      },
+      {
+        "command": "zeroci.exportHtml",
+        "title": "ZeroCI: Export HTML Audit Report"
+      },
+      {
+        "command": "zeroci.setLicense",
+        "title": "ZeroCI: Activate Offline License JWT"
+      },
+      {
+        "command": "zeroci.clearLicense",
+        "title": "ZeroCI: Clear Offline License"
+      }
+    ],
+    "configuration": {
+      "title": "ZeroCI",
+      "properties": {
+        "zeroci.requireShaPinning": {
+          "type": "boolean",
+          "default": true,
+          "description": "Treat unpinned third-party GitHub Actions (non-40-char SHA) as errors."
+        },
+        "zeroci.managedPolicyPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to an Org zeroci_managed_policy.json file. When loaded successfully, it overrides user defaults."
+        },
+        "zeroci.maxFiles": {
+          "type": "number",
+          "default": 500,
+          "minimum": 10,
+          "maximum": 2000,
+          "description": "Maximum CI/CD and container files to scan per workspace."
+        }
+      }
+    }
+  }
+}

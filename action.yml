@@ -1,0 +1,72 @@
+name: "ZeroCI Offline Security Audit"
+description: "100% offline pure-JS GitHub Actions, Dockerfile & Compose supply-chain security audit (26 rules, zero binaries, zero egress) emitting SARIF 2.1.0, Markdown, JSON, or HTML."
+author: "Liebreich Software"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  repo:
+    description: "Repository directory to audit"
+    required: false
+    default: "."
+  format:
+    description: "Output format: sarif | json | md | html"
+    required: false
+    default: "sarif"
+  out:
+    description: "Output file path"
+    required: false
+    default: "zeroci-report.sarif.json"
+  fail-on:
+    description: "Fail build on: error | warning | info | none"
+    required: false
+    default: "error"
+  policy:
+    description: "Optional path to zeroci_managed_policy.json"
+    required: false
+    default: ""
+  require-sha:
+    description: "Treat unpinned third-party Actions as errors (true/false)"
+    required: false
+    default: "true"
+
+outputs:
+  report-path:
+    description: "Path to generated ZeroCI security report"
+    value: ${{ steps.audit.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run ZeroCI Offline Audit
+      id: audit
+      shell: bash
+      env:
+        ZC_REPO: ${{ inputs.repo }}
+        ZC_FORMAT: ${{ inputs.format }}
+        ZC_OUT: ${{ inputs.out }}
+        ZC_FAIL_ON: ${{ inputs.fail-on }}
+        ZC_POLICY: ${{ inputs.policy }}
+        ZC_REQ_SHA: ${{ inputs.require-sha }}
+      run: |
+        set -euo pipefail
+        trim() {
+          local v="$1"
+          v="${v#"${v%%[![:space:]]*}"}"
+          v="${v%"${v##*[![:space:]]}"}"
+          printf '%s' "$v"
+        }
+        REPO="$(trim "$ZC_REPO")"
+        FORMAT="$(trim "$ZC_FORMAT")"
+        OUT="$(trim "$ZC_OUT")"
+        FAIL_ON="$(trim "$ZC_FAIL_ON")"
+        POLICY="$(trim "$ZC_POLICY")"
+        REQ_SHA="$(trim "$ZC_REQ_SHA")"
+        ARGS=(--repo "$REPO" --format "$FORMAT" --out "$OUT" --fail-on "$FAIL_ON")
+        if [ -n "$POLICY" ]; then ARGS+=(--policy "$POLICY"); fi
+        if [ "$REQ_SHA" = "false" ]; then ARGS+=(--no-require-sha); fi
+        rc=0
+        node "${{ github.action_path }}/cli/zeroci-audit.js" "${ARGS[@]}" || rc=$?
+        echo "report-path=$OUT" >> "$GITHUB_OUTPUT"
+        exit "$rc"

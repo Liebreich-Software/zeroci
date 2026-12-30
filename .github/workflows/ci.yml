@@ -1,0 +1,32 @@
+name: ZeroCI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeroci-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Syntax check & hostile test suite
+        working-directory: vscode
+        run: npm run check && npm test
+      - name: Dogfood ZeroCI self-audit (must score 100/100)
+        run: node cli/zeroci-audit.js --repo . --format sarif --out /tmp/zeroci-self.sarif.json --fail-on warning

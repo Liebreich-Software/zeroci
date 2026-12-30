@@ -1,0 +1,64 @@
+# ZeroCI — Offline GitHub Actions, Dockerfile & Compose Security Studio
+
+[![ZeroCI CI](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml/badge.svg)](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**100% offline. Zero external binaries (no Rust/Go/Haskell installs). Zero GitHub API token required. Zero telemetry. Zero egress.**
+
+Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compose*.yml` with **26 deterministic security rules**, **3 one-click VS Code Quick-Fixes**, an interactive **Workflow Job DAG Studio**, and **SARIF 2.1.0** CI gates.
+
+![ZeroCI DAG Overview](assets/screenshot-1-dag-overview.png)
+
+## GitHub Action (`@v1` — Zero-Egress CI Gate)
+
+```yaml
+name: ZeroCI Security Audit
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  zeroci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: Liebreich-Software/zeroci@v1
+        with:
+          repo: .
+          format: sarif
+          out: zeroci-report.sarif.json
+          fail-on: error
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: zeroci-report.sarif.json
+```
+
+## CLI (`zeroci-audit`, zero deps, Node >= 18)
+
+```bash
+node cli/zeroci-audit.js --repo . --format sarif --out zeroci-report.sarif.json --fail-on error
+```
+
+Valid `--format`: `sarif | json | md | html` · Valid `--fail-on`: `error | warning | info | none` (invalid values exit `2`, findings matching threshold exit `1`).
+
+## Rule Coverage (26 Rules)
+- **GitHub Actions (`ZC-GHA-001..012`):** unpinned third-party Actions (non-40-char SHA, allows `./local` and `@sha256:`), `pull_request_target` + untrusted head checkout, `CWE-78` script injection inside `run:`, missing / `write-all` `permissions:` (respects job-level override), `secrets: inherit` / secret echo, `actions/checkout` `persist-credentials`, `self-hosted` runner on untrusted triggers, unpinned container `image:`, deprecated commands / EOL majors, `curl|sh`, cache/artifact poisoning heuristic, missing `concurrency:` on deploy/release.
+- **Dockerfile (`ZC-DKR-001..008`):** unpinned `FROM`, final-stage root `USER` (multi-stage builder root allowed, `:nonroot` distroless allowed), hardcoded `ENV`/`ARG` secrets (100% masked), `curl|sh`, remote `ADD http(s)://`, `chmod 777`, risky `EXPOSE`, broad `COPY . .`.
+- **Docker Compose (`ZC-CMP-001..006`):** `privileged: true`, `docker.sock` mount, `network_mode`/`pid`/`ipc: host`, non-loopback DB/admin port bindings (incl. inline flow-lists), plaintext secrets in `environment:` (list, map, flow-list & flow-map, 100% masked), `:latest`/untagged images.
+
+## Screenshots
+| Findings & Remediation | Pinning Inventory | Evidence & Policy |
+| :---: | :---: | :---: |
+| ![Findings](assets/screenshot-2-findings-audit.png) | ![Inventory](assets/screenshot-3-pinning-inventory.png) | ![Evidence](assets/screenshot-4-evidence-policy.png) |
+
+## Scope Transparency & Licensing
+ZeroCI is a fast, zero-dependency static security auditor using a deterministic YAML-subset, Dockerfile continuation, and Compose parser. It is **not** a full `actionlint` expression compiler or BuildKit parser.
+
+- **Free Forever (Apache-2.0):** All 26 rules, inline IDE diagnostics, 3 quick-fixes, DAG Studio, IDE SARIF 2.1.0 export, CLI, and GitHub Action `@v1`.
+- **Optional Paid IDE Governance Packs (EUR, § 19 UStG, 1-year offline Ed25519 JWT):** Dev Pro (`€19`: IDE MD/HTML reports) · Team (`€49`, ≤15 seats: IDE JSON SHA-256 manifest & owner allow-lists) · Org Unlimited (`€149`: IDE managed policy enforcement & severity overrides).
+
+More at [liebreichsoftware.com](https://liebreichsoftware.com/).

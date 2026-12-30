@@ -1,0 +1,20 @@
+{
+  "requireShaPinning": true,
+  "approvedActionOwners": [
+    "actions",
+    "github",
+    "liebreich-software"
+  ],
+  "approvedRegistries": [
+    "ghcr.io",
+    "gcr.io",
+    "docker.io"
+  ],
+  "severityOverrides": {
+    "ZC-GHA-012": "info",
+    "ZC-DKR-008": "off"
+  },
+  "disabledRules": [],
+  "maxFiles": 500,
+  "maxFileBytes": 524288
+}
