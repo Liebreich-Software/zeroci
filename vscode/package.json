@@ -6,9 +6,10 @@
   "publisher": "liebreich-software",
   "license": "SEE LICENSE IN LICENSE.txt",
   "icon": "marketplace/icon-256x256.png",
-  "homepage": "https://liebreichsoftware.com/",
+  "homepage": "https://liebreichsoftware.com/apps/zeroci/",
   "bugs": {
-    "url": "https://liebreichsoftware.com/"
+    "url": "https://github.com/Liebreich-Software/zeroci/issues",
+    "email": "support@liebreichsoftware.com"
   },
   "scripts": {
     "check": "node --check src/extension.js && node --check src/webview/panelHtml.js && node --check src/core/scanner.js && node --check src/core/quickFix.js && node --check src/core/rulesGha.js && node --check src/core/rulesDocker.js && node --check src/core/rulesCompose.js",
@@ -108,5 +109,9 @@
         }
       }
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Liebreich-Software/zeroci.git"
   }
 }

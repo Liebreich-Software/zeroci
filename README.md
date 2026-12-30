@@ -61,4 +61,4 @@ ZeroCI is a fast, zero-dependency static security auditor using a deterministic 
 - **Free Forever (Apache-2.0):** All 26 rules, inline IDE diagnostics, 3 quick-fixes, DAG Studio, IDE SARIF 2.1.0 export, CLI, and GitHub Action `@v1`.
 - **Optional Paid IDE Governance Packs (EUR, § 19 UStG, 1-year offline Ed25519 JWT):** Dev Pro (`€19`: IDE MD/HTML reports) · Team (`€49`, ≤15 seats: IDE JSON SHA-256 manifest & owner allow-lists) · Org Unlimited (`€149`: IDE managed policy enforcement & severity overrides).
 
-More at [liebreichsoftware.com](https://liebreichsoftware.com/).
+Product page & offline Ed25519 tiers: [liebreichsoftware.com/apps/zeroci/](https://liebreichsoftware.com/apps/zeroci/) · [Pricing](https://liebreichsoftware.com/pricing/).
