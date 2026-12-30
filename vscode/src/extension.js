@@ -18,7 +18,7 @@ const { formatReport } = require("./core/exporters");
 const { renderPanelHtml } = require("./webview/panelHtml");
 
 const SECRET_KEY = "zeroci.licenseToken";
-const UPGRADE_URL = "https://liebreichsoftware.com/apps/zeroci/";
+const UPGRADE_URL = "https://liebreichsoftware.com/pricing/";
 
 let lastActiveEditorUri = null;
 let currentPanel = null;
