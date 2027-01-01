@@ -888,3 +888,12 @@ test("13. Gen169/Gen170: no_supported_files rc=2 + sticky PR-Comment Security Sc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("14. Gen172: action.yml defaults post-pr-comment to false (strict zero-egress) and checks spawnSync errors/status", () => {
+  const actionYml = fs.readFileSync(path.join(ROOT, "action.yml"), "utf8");
+  const commentBlock = actionYml.match(/post-pr-comment:[\s\S]*?(?=\n  [a-z]|$)/);
+  assert.ok(commentBlock, "post-pr-comment input block missing");
+  assert.match(commentBlock[0], /default:\s*"false"/, "post-pr-comment MUST default to false for zero-egress CI");
+  assert.ok(actionYml.includes("r1.error") && actionYml.includes("r1.status!==0&&r1.status!==2"), "audit spawnSync must check error/status");
+  assert.ok(actionYml.includes("r2.error") && actionYml.includes("r2.status!==0"), "pr-comment spawnSync must check error/status");
+});

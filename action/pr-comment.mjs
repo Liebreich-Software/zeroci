@@ -86,7 +86,7 @@ export function buildScorecardMarkdown(report, opts = {}) {
 
   lines.push(
     "---",
-    `Manifest SHA-256: \`${escapeMdCell(report && report.manifestSha256)}\` · Set \`post-pr-comment: "false"\` for strict air-gapped runners · [ZeroCI VS Code / Open VSX & Governance Packs](${PRODUCT_URL})`
+    `Manifest SHA-256: \`${escapeMdCell(report && report.manifestSha256)}\` · PR comments are opt-in (\`post-pr-comment: "false"\` by default for strict zero-egress) · [ZeroCI VS Code / Open VSX & Governance Packs](${PRODUCT_URL})`
   );
   return lines.join("\n") + "\n";
 }

@@ -6,7 +6,7 @@
 
 **100% offline scanning. Zero external binaries (no Rust/Go/Haskell installs). Zero telemetry. Zero egress during audits.**
 
-Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compose*.yml` with **26 deterministic security rules**, **3 one-click VS Code Quick-Fixes**, an interactive **Workflow Job DAG Studio**, **SARIF 2.1.0**, and a **single sticky PR-Comment Security Scorecard** (`post-pr-comment: "true"`, or set `"false"` for strict air-gapped CI).
+Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compose*.yml` with **26 deterministic security rules**, **3 one-click VS Code Quick-Fixes**, an interactive **Workflow Job DAG Studio**, **SARIF 2.1.0**, and an **opt-in single sticky PR-Comment Security Scorecard** (`post-pr-comment: "false"` by default for strict zero-egress CI; set `"true"` to post via `api.github.com` using `GITHUB_TOKEN`).
 
 ![ZeroCI DAG Overview](assets/screenshot-1-dag-overview.png)
 
@@ -34,7 +34,7 @@ jobs:
           out: zeroci-report.sarif.json
           fail-on: error
           require-sha: "true"
-          post-pr-comment: "true" # set "false" for strict zero-egress runners
+          post-pr-comment: "false" # default false (strict zero-egress); set "true" to post PR comment via GitHub API
       - uses: github/codeql-action/upload-sarif@v3
         if: always()
         with:

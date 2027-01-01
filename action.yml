@@ -31,9 +31,9 @@ inputs:
     required: false
     default: "true"
   post-pr-comment:
-    description: "Post/update 1 sticky PR Security Scorecard comment (set false for strict zero-egress CI)"
+    description: "Opt-in: post/update 1 sticky PR Security Scorecard comment via GitHub API using GITHUB_TOKEN (default false for strict zero-egress CI)"
     required: false
-    default: "true"
+    default: "false"
   github-token:
     description: "GitHub token used when post-pr-comment is true (requires pull-requests: write)"
     required: false
@@ -87,4 +87,4 @@ runs:
         ZC_REPO: ${{ inputs.repo }}
         ZC_POLICY: ${{ inputs.policy }}
         ZC_REQ_SHA: ${{ inputs.require-sha }}
-      run: node -e 'const fs=require("fs"),cp=require("child_process"),os=require("os"),p=require("path");const j=p.join(process.env.RUNNER_TEMP||os.tmpdir(),"zeroci-scorecard.json");const a=[p.join(process.argv[1],"cli","zeroci-audit.js"),"--repo",(process.env.ZC_REPO||".").trim(),"--format","json","--out",j,"--fail-on","none"];if((process.env.ZC_POLICY||"").trim())a.push("--policy",process.env.ZC_POLICY.trim());if((process.env.ZC_REQ_SHA||"").trim()==="false")a.push("--no-require-sha");cp.spawnSync(process.execPath,a,{stdio:"inherit"});cp.spawnSync(process.execPath,[p.join(process.argv[1],"action","pr-comment.mjs"),"--report",j],{stdio:"inherit"});' "${{ github.action_path }}"
+      run: node -e 'const fs=require("fs"),cp=require("child_process"),os=require("os"),p=require("path");const j=p.join(process.env.RUNNER_TEMP||os.tmpdir(),"zeroci-scorecard.json");const a=[p.join(process.argv[1],"cli","zeroci-audit.js"),"--repo",(process.env.ZC_REPO||".").trim(),"--format","json","--out",j,"--fail-on","none"];if((process.env.ZC_POLICY||"").trim())a.push("--policy",process.env.ZC_POLICY.trim());if((process.env.ZC_REQ_SHA||"").trim()==="false")a.push("--no-require-sha");const r1=cp.spawnSync(process.execPath,a,{stdio:"inherit"});if(r1.error){console.error("zeroci-audit spawn failed:",r1.error.message);process.exit(1);}if(r1.status!==0&&r1.status!==2){console.error("zeroci-audit exited with status:",r1.status);process.exit(r1.status||1);}if(!fs.existsSync(j)){console.error("zeroci-scorecard JSON missing:",j);process.exit(1);}const r2=cp.spawnSync(process.execPath,[p.join(process.argv[1],"action","pr-comment.mjs"),"--report",j],{stdio:"inherit"});if(r2.error){console.error("zeroci pr-comment spawn failed:",r2.error.message);process.exit(1);}if(r2.status!==0){console.error("zeroci pr-comment exited with status:",r2.status);process.exit(r2.status||1);}' "${{ github.action_path }}"
