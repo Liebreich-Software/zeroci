@@ -30,6 +30,14 @@ inputs:
     description: "Treat unpinned third-party Actions as errors (true/false)"
     required: false
     default: "true"
+  post-pr-comment:
+    description: "Post/update 1 sticky PR Security Scorecard comment (set false for strict zero-egress CI)"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used when post-pr-comment is true (requires pull-requests: write)"
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   report-path:
@@ -70,3 +78,13 @@ runs:
         node "${{ github.action_path }}/cli/zeroci-audit.js" "${ARGS[@]}" || rc=$?
         echo "report-path=$OUT" >> "$GITHUB_OUTPUT"
         exit "$rc"
+    - name: Post Sticky PR Security Scorecard
+      id: comment
+      if: ${{ always() && inputs.post-pr-comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ZC_REPO: ${{ inputs.repo }}
+        ZC_POLICY: ${{ inputs.policy }}
+        ZC_REQ_SHA: ${{ inputs.require-sha }}
+      run: node -e 'const fs=require("fs"),cp=require("child_process"),os=require("os"),p=require("path");const j=p.join(process.env.RUNNER_TEMP||os.tmpdir(),"zeroci-scorecard.json");const a=[p.join(process.argv[1],"cli","zeroci-audit.js"),"--repo",(process.env.ZC_REPO||".").trim(),"--format","json","--out",j,"--fail-on","none"];if((process.env.ZC_POLICY||"").trim())a.push("--policy",process.env.ZC_POLICY.trim());if((process.env.ZC_REQ_SHA||"").trim()==="false")a.push("--no-require-sha");cp.spawnSync(process.execPath,a,{stdio:"inherit"});cp.spawnSync(process.execPath,[p.join(process.argv[1],"action","pr-comment.mjs"),"--report",j],{stdio:"inherit"});' "${{ github.action_path }}"

@@ -9,7 +9,7 @@
 const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
-const { scanWorkspace } = require("./core/scanner");
+const { scanWorkspace, hasNoSupportedFiles, SUPPORTED_TARGETS_LABEL } = require("./core/scanner");
 const { loadPolicyFile, normalizePolicy } = require("./core/policy");
 const { verifyLicenseToken, resolveEntitlements } = require("./core/license");
 const { assertContainedFile } = require("./core/pathJail");
@@ -18,7 +18,7 @@ const { formatReport } = require("./core/exporters");
 const { renderPanelHtml } = require("./webview/panelHtml");
 
 const SECRET_KEY = "zeroci.licenseToken";
-const UPGRADE_URL = "https://liebreichsoftware.com/pricing/";
+const UPGRADE_URL = "https://liebreichsoftware.com/apps/zeroci/#pricing";
 
 let lastActiveEditorUri = null;
 let currentPanel = null;
@@ -142,9 +142,15 @@ async function runScan(context, showNotice) {
     currentPanel.webview.html = renderPanelHtml({ report, entitlements });
   }
   if (showNotice) {
-    vscode.window.showInformationMessage(
-      `ZeroCI: Score ${report.summary.score}/100 (${report.summary.errors} errors, ${report.summary.warnings} warnings across ${report.summary.filesScanned} files).`
-    );
+    if (hasNoSupportedFiles(report)) {
+      vscode.window.showWarningMessage(
+        `ZeroCI: No supported files found (${SUPPORTED_TARGETS_LABEL}). This is NOT a passing security audit.`
+      );
+    } else {
+      vscode.window.showInformationMessage(
+        `ZeroCI: Score ${report.summary.score}/100 (${report.summary.errors} errors, ${report.summary.warnings} warnings across ${report.summary.filesScanned} files).`
+      );
+    }
   }
   return report;
 }
@@ -224,6 +230,8 @@ async function openStudio(context, activeTab) {
       await vscode.commands.executeCommand("zeroci.setLicense");
     } else if (msg.type === "clearLicense") {
       await vscode.commands.executeCommand("zeroci.clearLicense");
+    } else if (msg.type === "upgradePro") {
+      await vscode.commands.executeCommand("zeroci.upgradePro");
     }
   });
 }
@@ -303,6 +311,9 @@ function activate(context) {
         currentPanel.webview.html = renderPanelHtml({ report: lastReport, entitlements, activeTab: "evidence" });
       }
     }),
+    vscode.commands.registerCommand("zeroci.upgradePro", async () => {
+      await vscode.env.openExternal(vscode.Uri.parse(UPGRADE_URL));
+    }),
     vscode.commands.registerCommand("zeroci.clearLicense", async () => {
       await context.secrets.delete(SECRET_KEY);
       vscode.window.showInformationMessage("ZeroCI: License cleared (Free Forever tier active).");
@@ -310,6 +321,9 @@ function activate(context) {
         const { entitlements } = await getEntitlements(context);
         currentPanel.webview.html = renderPanelHtml({ report: lastReport, entitlements, activeTab: "evidence" });
       }
+    }),
+    vscode.commands.registerCommand("zeroci.upgradePro", async () => {
+      await vscode.env.openExternal(vscode.Uri.parse(UPGRADE_URL));
     })
   );
 

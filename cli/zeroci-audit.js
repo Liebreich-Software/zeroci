@@ -7,7 +7,7 @@
  */
 const fs = require("fs");
 const path = require("path");
-const { scanWorkspace, shouldFail } = require("../vscode/src/core/scanner");
+const { scanWorkspace, shouldFail, hasNoSupportedFiles, SUPPORTED_TARGETS_LABEL } = require("../vscode/src/core/scanner");
 const { loadPolicyFile, normalizePolicy } = require("../vscode/src/core/policy");
 const { formatReport } = require("../vscode/src/core/exporters");
 
@@ -91,6 +91,13 @@ function main() {
     fs.writeFileSync(outPath, rendered, "utf8");
   } else {
     process.stdout.write(rendered);
+  }
+
+  if (hasNoSupportedFiles(report)) {
+    process.stderr.write(
+      `ZeroCI: status=no_supported_files score=N/A files=0 errors=0 warnings=0 info=0 (supported: ${SUPPORTED_TARGETS_LABEL})\n`
+    );
+    process.exit(2);
   }
 
   process.stderr.write(

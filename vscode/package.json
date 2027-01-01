@@ -2,7 +2,7 @@
   "name": "liebreich-zeroci",
   "displayName": "ZeroCI — Offline GitHub Actions, Dockerfile & Compose Security",
   "description": "100% offline, zero-egress, zero-binary CI/CD supply-chain auditor: 26 rules for GitHub Actions, Dockerfiles & Compose, 3 one-click quick-fixes, DAG Studio & SARIF 2.1.0.",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "publisher": "liebreich-software",
   "license": "SEE LICENSE IN LICENSE.txt",
   "icon": "marketplace/icon-256x256.png",
@@ -49,7 +49,8 @@
     "onCommand:zeroci.exportMarkdown",
     "onCommand:zeroci.exportHtml",
     "onCommand:zeroci.setLicense",
-    "onCommand:zeroci.clearLicense"
+    "onCommand:zeroci.clearLicense",
+    "onCommand:zeroci.upgradePro"
   ],
   "main": "./src/extension.js",
   "contributes": {
@@ -85,6 +86,10 @@
       {
         "command": "zeroci.clearLicense",
         "title": "ZeroCI: Clear Offline License"
+      },
+      {
+        "command": "zeroci.upgradePro",
+        "title": "ZeroCI: Upgrade to Pro / Team / Org (€19–€149)"
       }
     ],
     "configuration": {

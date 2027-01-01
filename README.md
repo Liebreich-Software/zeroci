@@ -2,14 +2,15 @@
 
 [![ZeroCI CI](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml/badge.svg)](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-ZeroCI-238636.svg)](https://github.com/marketplace/actions/zeroci-offline-security-audit)
 
-**100% offline. Zero external binaries (no Rust/Go/Haskell installs). Zero GitHub API token required. Zero telemetry. Zero egress.**
+**100% offline scanning. Zero external binaries (no Rust/Go/Haskell installs). Zero telemetry. Zero egress during audits.**
 
-Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compose*.yml` with **26 deterministic security rules**, **3 one-click VS Code Quick-Fixes**, an interactive **Workflow Job DAG Studio**, and **SARIF 2.1.0** CI gates.
+Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compose*.yml` with **26 deterministic security rules**, **3 one-click VS Code Quick-Fixes**, an interactive **Workflow Job DAG Studio**, **SARIF 2.1.0**, and a **single sticky PR-Comment Security Scorecard** (`post-pr-comment: "true"`, or set `"false"` for strict air-gapped CI).
 
 ![ZeroCI DAG Overview](assets/screenshot-1-dag-overview.png)
 
-## GitHub Action (`@v1` — Zero-Egress CI Gate)
+## GitHub Action (`@v1` — [Marketplace Listing](https://github.com/marketplace/actions/zeroci-offline-security-audit))
 
 ```yaml
 name: ZeroCI Security Audit
@@ -17,6 +18,7 @@ on: [push, pull_request]
 permissions:
   contents: read
   security-events: write
+  pull-requests: write # optional: for sticky PR Security Scorecard
 
 jobs:
   zeroci:
@@ -31,6 +33,8 @@ jobs:
           format: sarif
           out: zeroci-report.sarif.json
           fail-on: error
+          require-sha: "true"
+          post-pr-comment: "true" # set "false" for strict zero-egress runners
       - uses: github/codeql-action/upload-sarif@v3
         if: always()
         with:
@@ -61,4 +65,4 @@ ZeroCI is a fast, zero-dependency static security auditor using a deterministic 
 - **Free Forever (Apache-2.0):** All 26 rules, inline IDE diagnostics, 3 quick-fixes, DAG Studio, IDE SARIF 2.1.0 export, CLI, and GitHub Action `@v1`.
 - **Optional Paid IDE Governance Packs (EUR, § 19 UStG, 1-year offline Ed25519 JWT):** Dev Pro (`€19`: IDE MD/HTML reports) · Team (`€49`, ≤15 seats: IDE JSON SHA-256 manifest & owner allow-lists) · Org Unlimited (`€149`: IDE managed policy enforcement & severity overrides).
 
-Product page & offline Ed25519 tiers: [liebreichsoftware.com/apps/zeroci/](https://liebreichsoftware.com/apps/zeroci/) · [Pricing](https://liebreichsoftware.com/pricing/).
+Product page & offline Ed25519 tiers: [liebreichsoftware.com/apps/zeroci/](https://liebreichsoftware.com/apps/zeroci/#pricing) · [GitHub Marketplace](https://github.com/marketplace/actions/zeroci-offline-security-audit).

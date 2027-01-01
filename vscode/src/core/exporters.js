@@ -7,6 +7,12 @@
 const { escapeHtml } = require("./safeJson");
 
 const INFO_URI = "https://liebreichsoftware.com/";
+const SUPPORTED_TARGETS_LABEL = ".github/workflows/*.{yml,yaml}, action.{yml,yaml}, Dockerfile*, *compose*.{yml,yaml}";
+
+function isNoSupportedFiles(report) {
+  const s = (report && report.summary) || {};
+  return s.filesScanned === 0 || s.status === "no_supported_files" || s.score == null;
+}
 
 function toSarifLevel(sev) {
   if (sev === "error") return "error";
@@ -31,6 +37,7 @@ function toSarif(report) {
       });
     }
   }
+  const noFiles = isNoSupportedFiles(report);
   const sarif = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -44,9 +51,29 @@ function toSarif(report) {
             rules: Array.from(ruleMap.values()),
           },
         },
+        ...(noFiles
+          ? {
+              invocations: [
+                {
+                  executionSuccessful: true,
+                  toolExecutionNotifications: [
+                    {
+                      level: "warning",
+                      descriptor: { id: "ZC-NO-TARGETS" },
+                      message: {
+                        text: `No supported ZeroCI targets found (supported: ${SUPPORTED_TARGETS_LABEL}). This is NOT a passing security audit.`,
+                      },
+                    },
+                  ],
+                },
+              ],
+            }
+          : {}),
         properties: {
           manifestSha256: report.manifestSha256,
-          securityScore: report.summary.score,
+          status: report.summary.status || (noFiles ? "no_supported_files" : "pass"),
+          filesScanned: report.summary.filesScanned,
+          securityScore: noFiles ? null : report.summary.score,
         },
         results: report.findings.map((f) => ({
           ruleId: f.ruleId,
@@ -77,10 +104,12 @@ function mdCell(s) {
 
 function toMarkdown(report) {
   const s = report.summary;
+  const noFiles = isNoSupportedFiles(report);
   const lines = [
     `# ZeroCI Security Audit Report — ${report.rootName}`,
     "",
-    `- **Security Score:** **${s.score}/100**`,
+    `- **Status:** **${noFiles ? "NO SUPPORTED FILES" : String(s.status || "pass").toUpperCase()}**`,
+    `- **Security Score:** **${noFiles ? "N/A (0 supported files scanned)" : `${s.score}/100`}**`,
     `- **Files Scanned:** ${s.filesScanned} (${s.workflows} workflows, ${s.filesSkipped} skipped)`,
     `- **Findings:** ${s.errors} error · ${s.warnings} warning · ${s.info} info`,
     `- **Pinning:** ${s.actionsCount - s.unpinnedActions}/${s.actionsCount} Actions SHA-pinned · ${s.imagesCount - s.unpinnedImages}/${s.imagesCount} Images digest-pinned`,
@@ -90,7 +119,9 @@ function toMarkdown(report) {
     `> ${report.scopeNote}`,
     "",
   ];
-  if (report.findings.length === 0) {
+  if (noFiles) {
+    lines.push(`No supported files scanned (supported: \`${SUPPORTED_TARGETS_LABEL}\`). This is NOT a passing security audit.`);
+  } else if (report.findings.length === 0) {
     lines.push("No findings detected.");
   } else {
     lines.push("| Severity | Rule | Location | Title | Message |");
@@ -107,6 +138,7 @@ function toMarkdown(report) {
 
 function toHtml(report) {
   const s = report.summary;
+  const noFiles = isNoSupportedFiles(report);
   const rows = report.findings
     .map(
       (f) => `<tr>
@@ -148,14 +180,14 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}
 <h1>ZeroCI Security Audit — ${escapeHtml(report.rootName)}</h1>
 <div class="meta">Manifest SHA-256: <code>${escapeHtml(report.manifestSha256)}</code> · ${escapeHtml(report.generatedAt)}</div>
 <div class="cards">
-<div class="card"><div class="num">${escapeHtml(s.score)}/100</div><div class="lbl">Security Score</div></div>
+<div class="card"><div class="num">${noFiles ? "N/A" : `${escapeHtml(s.score)}/100`}</div><div class="lbl">${noFiles ? "No Supported Files" : "Security Score"}</div></div>
 <div class="card"><div class="num">${escapeHtml(s.errors)}</div><div class="lbl">Errors</div></div>
 <div class="card"><div class="num">${escapeHtml(s.warnings)}</div><div class="lbl">Warnings</div></div>
 <div class="card"><div class="num">${escapeHtml(s.unpinnedActions)}/${escapeHtml(s.actionsCount)}</div><div class="lbl">Unpinned Actions</div></div>
 </div>
 <table>
 <thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Detail</th></tr></thead>
-<tbody>${rows || '<tr><td colspan="4">No findings detected.</td></tr>'}</tbody>
+<tbody>${rows || (noFiles ? `<tr><td colspan="4">No supported files scanned (supported: <code>${escapeHtml(SUPPORTED_TARGETS_LABEL)}</code>). This is NOT a passing security audit.</td></tr>` : '<tr><td colspan="4">No findings detected.</td></tr>')}</tbody>
 </table>
 </body>
 </html>

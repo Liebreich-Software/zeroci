@@ -114,7 +114,8 @@ function renderPanelHtml(state) {
       unpinnedActions: 0,
       imagesCount: 0,
       unpinnedImages: 0,
-      score: 100,
+      score: null,
+      status: "no_supported_files",
     },
     workflows: [],
     inventory: { actions: [], images: [] },
@@ -124,7 +125,8 @@ function renderPanelHtml(state) {
   const s = report.summary;
   const activeTab = state.activeTab || "overview";
 
-  const scoreCls = s.score >= 85 ? "score-good" : s.score >= 55 ? "score-warn" : "score-bad";
+  const noFiles = s.filesScanned === 0 || s.status === "no_supported_files" || s.score == null;
+  const scoreCls = noFiles ? "score-warn" : s.score >= 85 ? "score-good" : s.score >= 55 ? "score-warn" : "score-bad";
 
   const findingsRows = report.findings
     .map(
@@ -268,7 +270,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
 <main class="wrap">
   <section id="tab-overview" class="tab-panel ${activeTab === "overview" ? "active" : ""}">
     <div class="kpis">
-      <div class="kpi"><div class="val ${scoreCls}">${escapeHtml(s.score)}/100</div><div class="lbl">Security Score</div></div>
+      <div class="kpi"><div class="val ${scoreCls}">${noFiles ? "N/A" : `${escapeHtml(s.score)}/100`}</div><div class="lbl">${noFiles ? "No Supported Files" : "Security Score"}</div></div>
       <div class="kpi"><div class="val score-bad">${escapeHtml(s.errors)}</div><div class="lbl">Critical Errors</div></div>
       <div class="kpi"><div class="val score-warn">${escapeHtml(s.warnings)}</div><div class="lbl">Warnings</div></div>
       <div class="kpi"><div class="val">${escapeHtml(s.actionsCount - s.unpinnedActions)}/${escapeHtml(s.actionsCount)}</div><div class="lbl">Actions SHA-Pinned</div></div>
@@ -304,7 +306,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
       </div>
       <table>
         <thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Detail &amp; Remediation</th></tr></thead>
-        <tbody id="findingsBody">${findingsRows || '<tr><td colspan="4" class="empty">Zero findings — all scanned files passed.</td></tr>'}</tbody>
+        <tbody id="findingsBody">${findingsRows || (noFiles ? '<tr><td colspan="4" class="empty">No supported files scanned (.github/workflows/*.{yml,yaml}, action.{yml,yaml}, Dockerfile*, *compose*.{yml,yaml}). Kubernetes YAML and Terraform HCL are not supported — this is NOT a passing audit.</td></tr>' : '<tr><td colspan="4" class="empty">Zero findings — all scanned files passed.</td></tr>')}</tbody>
       </table>
     </div>
   </section>
@@ -350,6 +352,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
       </div>
       <div class="export-row">
         <button class="btn btn-primary" data-cmd="setLicense">Activate Offline License JWT</button>
+        <button class="btn" data-cmd="upgradePro">Get Pro / Team / Org (€19–€149) ↗</button>
         <button class="btn" data-cmd="clearLicense">Clear License</button>
       </div>
     </div>
@@ -377,6 +380,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
       else if (cmd === "openFile") post({ type: "openFile", file: el.getAttribute("data-file"), line: Number(el.getAttribute("data-line") || 1) });
       else if (cmd === "setLicense") post({ type: "setLicense" });
       else if (cmd === "clearLicense") post({ type: "clearLicense" });
+      else if (cmd === "upgradePro") post({ type: "upgradePro" });
     });
   });
   var sevEl = document.getElementById("sevFilter");

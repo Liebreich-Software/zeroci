@@ -353,9 +353,9 @@ test("6. SARIF 2.1.0 schema, CLI --fail-on error exit 1, and action.yml bash fai
     assert.equal(sarif.runs[0].tool.driver.informationUri, INFO_URI);
     assert.ok(sarif.runs[0].results.some((r) => r.ruleId === "ZC-DKR-002"));
 
-    // Extract run script from action.yml and execute directly in bash
+    // Extract Step 1 run script from action.yml (up to next step) and execute directly in bash
     const yml = fs.readFileSync(ACTION_YML, "utf8");
-    const runMatch = yml.match(/run: \|\n([\s\S]+)$/);
+    const runMatch = yml.match(/run: \|\n([\s\S]*?)(?:\n    - name:|$)/);
     assert.ok(runMatch, "action.yml run block not found");
     const script = runMatch[1]
       .split("\n")
@@ -807,5 +807,84 @@ test("12. R2 regression: strict YAML & quote-safe Quick-Fixes (all 4 P0 cases), 
     assert.equal(pwnRules.includes("ZC-GHA-006"), false, `False ZC-GHA-006 with persist-credentials: false in flow-map`);
   } finally {
     fs.rmSync(dA12, { recursive: true, force: true });
+  }
+});
+
+test("13. Gen169/Gen170: no_supported_files rc=2 + sticky PR-Comment Security Scorecard (zero spam, 403 safe, XSS/MD safe)", async () => {
+  const dir = makeTempDir("zc-nosup-");
+  try {
+    writeFile(dir, "k8s-pod.yaml", "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - name: c\n    image: alpine\n    securityContext:\n      privileged: true\n");
+    let rc = 0;
+    let out = "";
+    try {
+      out = execFileSync(process.execPath, [CLI, "--repo", dir, "--format", "json"], { stdio: "pipe", encoding: "utf8" });
+    } catch (e) {
+      rc = e.status;
+      out = String(e.stdout || "");
+    }
+    assert.equal(rc, 2, "CLI must exit 2 when 0 supported files scanned (never silent 100/100)");
+    const report = JSON.parse(out);
+    assert.equal(report.summary.status, "no_supported_files");
+    assert.equal(report.summary.score, null);
+
+    const mod = await import("file://" + path.join(ROOT, "action", "pr-comment.mjs"));
+    const mdNoSup = mod.buildScorecardMarkdown(report);
+    assert.ok(mdNoSup.includes(mod.COMMENT_MARKER));
+    assert.ok(mdNoSup.includes("NO SUPPORTED FILES"));
+    assert.ok(mdNoSup.includes("NOT a passing security audit"));
+
+    // Markdown table escape check
+    const evilReport = {
+      manifestSha256: "abc123",
+      summary: { status: "fail", score: 84, filesScanned: 1, workflows: 1, filesSkipped: 0, errors: 1, warnings: 0, info: 0, actionsCount: 1, unpinnedActions: 1, imagesCount: 0, unpinnedImages: 0 },
+      findings: [{ severity: "error", ruleId: "ZC-GHA-001", file: "a|b\n<script>.yml", line: 3, title: "Unpinned `act`", remediation: "Pin SHA | full" }],
+    };
+    const mdEvil = mod.buildScorecardMarkdown(evilReport);
+    assert.ok(mdEvil.includes("a\\|b &lt;script&gt;.yml:3"));
+    assert.ok(mdEvil.includes("Unpinned 'act'"));
+    assert.ok(mdEvil.includes("https://github.com/marketplace/actions/zeroci-offline-security-audit"));
+
+    // Sticky upsert: first call POSTs, second call PATCHes same comment ID (no duplicate spam!)
+    const calls = [];
+    const comments = [];
+    const mockFetch = async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url });
+      if ((init.method || "GET") === "GET") {
+        return { ok: true, status: 200, json: async () => comments.slice() };
+      }
+      if (init.method === "POST") {
+        const body = JSON.parse(init.body).body;
+        const c = { id: 42, body };
+        comments.push(c);
+        return { ok: true, status: 201, json: async () => c };
+      }
+      if (init.method === "PATCH") {
+        comments[0].body = JSON.parse(init.body).body;
+        return { ok: true, status: 200, json: async () => comments[0] };
+      }
+      return { ok: false, status: 500, json: async () => ({}) };
+    };
+    const r1 = await mod.upsertStickyPrComment({ token: "tok", repo: "Liebreich-Software/zeroci", prNumber: 7, body: mdEvil, fetchFn: mockFetch });
+    assert.equal(r1.posted, true);
+    assert.equal(r1.updated, false);
+    const r2 = await mod.upsertStickyPrComment({ token: "tok", repo: "Liebreich-Software/zeroci", prNumber: 7, body: mdNoSup, fetchFn: mockFetch });
+    assert.equal(r2.posted, true);
+    assert.equal(r2.updated, true);
+    assert.equal(comments.length, 1, "Must keep exactly 1 sticky comment per PR");
+
+    // 403 read-only fork PR returns posted:false gracefully without throwing
+    const r403 = await mod.upsertStickyPrComment({
+      token: "tok",
+      repo: "Liebreich-Software/zeroci",
+      prNumber: 7,
+      body: mdEvil,
+      fetchFn: async () => ({ ok: false, status: 403, json: async () => ({}) }),
+    });
+    assert.equal(r403.posted, false);
+    assert.equal(r403.reason, "list_http_403");
+    assert.equal(mod.resolvePrNumber({ pull_request: { number: 12 } }), 12);
+    assert.equal(mod.resolvePrNumber({ ref: "refs/heads/main" }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

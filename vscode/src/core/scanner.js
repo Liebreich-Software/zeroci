@@ -22,9 +22,17 @@ function canonicalStringify(val) {
   return JSON.stringify(val);
 }
 
+const SUPPORTED_TARGETS_LABEL = ".github/workflows/*.{yml,yaml}, action.{yml,yaml}, Dockerfile*, *compose*.{yml,yaml}";
+
 function computeScore(summary) {
+  if (!summary || summary.filesScanned === 0) return null;
   const penalty = summary.errors * 16 + summary.warnings * 5 + summary.info * 1;
   return Math.max(0, Math.min(100, 100 - penalty));
+}
+
+function hasNoSupportedFiles(report) {
+  if (!report || !report.summary) return true;
+  return report.summary.filesScanned === 0 || report.summary.status === "no_supported_files";
 }
 
 function scanWorkspace(rootDir, options) {
@@ -103,10 +111,18 @@ function scanWorkspace(rootDir, options) {
     unpinnedImages: inventory.images.filter((i) => !i.pinned).length,
   };
   summary.score = computeScore(summary);
+  summary.status =
+    summary.filesScanned === 0
+      ? "no_supported_files"
+      : summary.errors > 0
+      ? "fail"
+      : summary.warnings > 0
+      ? "warn"
+      : "pass";
 
   const manifestPayload = {
     tool: "zeroci",
-    version: "1.0.0",
+    version: "1.0.3",
     files: fileHashes,
     summary,
     findings,
@@ -118,10 +134,13 @@ function scanWorkspace(rootDir, options) {
 
   return {
     tool: "zeroci",
-    version: "1.0.0",
+    version: "1.0.3",
     rootName: require("path").basename(discovery.rootReal),
     generatedAt: new Date().toISOString(),
-    scopeNote: "Deterministic zero-egress static security audit (YAML-subset + Dockerfile + Compose). Not a full actionlint expression compiler or BuildKit parser.",
+    scopeNote:
+      summary.filesScanned === 0
+        ? `No supported files scanned (supported: ${SUPPORTED_TARGETS_LABEL}). Kubernetes YAML and Terraform HCL are not supported — this is NOT a passing audit.`
+        : "Deterministic zero-egress static security audit (YAML-subset + Dockerfile + Compose). Not a full actionlint expression compiler or BuildKit parser.",
     policyLoaded: Boolean(opts.policyLoaded),
     manifestSha256,
     summary,
@@ -142,6 +161,8 @@ function shouldFail(report, failOn) {
 }
 
 module.exports = {
+  SUPPORTED_TARGETS_LABEL,
+  hasNoSupportedFiles,
   scanWorkspace,
   shouldFail,
   canonicalStringify,
