@@ -58,7 +58,7 @@ brew install liebreich-software/tap/zeroci
 zeroci-audit --repo . --format sarif --out zeroci-report.sarif.json --fail-on error
 
 # Python zero-install (PyPI liebreich 1.3.0, 0 mandatory dependencies)
-uvx liebreich zeroci . --format sarif
+uvx liebreich zeroci --repo . --format sarif
 ```
 
 Or run directly from source:
