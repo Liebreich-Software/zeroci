@@ -2,7 +2,7 @@
 
 /**
  * ZeroCI unified O(N) streaming workspace scanner.
- * Orchestrates realpath-jailed discovery + 26 rules (GHA, Dockerfile, Compose)
+ * Orchestrates realpath-jailed discovery + 28 rules (GHA, Dockerfile, Compose)
  * + streaming chunked file I/O & incremental SHA-256 manifest (bounded RAM even on 20-50 MB files!).
  */
 const crypto = require("crypto");
@@ -308,7 +308,7 @@ function scanWorkspace(rootDir, options) {
 
   const manifestPayload = {
     tool: "zeroci",
-    version: "1.2.0",
+    version: "1.2.1",
     files: fileHashes,
     summary,
     findings,
@@ -319,7 +319,7 @@ function scanWorkspace(rootDir, options) {
 
   return {
     tool: "zeroci",
-    version: "1.2.0",
+    version: "1.2.1",
     rootName: path.basename(discovery.rootReal),
     generatedAt: new Date().toISOString(),
     scopeNote:

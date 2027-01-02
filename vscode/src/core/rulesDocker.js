@@ -8,7 +8,23 @@
 const { maskSecretValue, isSafePlaceholder, isSecretKeyName, containsKnownSecretValue, unquote } = require("./secretMask");
 
 const DIGEST64_RE = /@sha256:[0-9a-f]{64}$/i;
-const SHELL_BIN_RE = /^(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|ash|dash)(?:\s|$|[;&|)])/i;
+const SHELL_INTERPRETERS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "ash",
+  "dash",
+  "ksh",
+  "python",
+  "python3",
+  "node",
+  "perl",
+  "ruby",
+  "pwsh",
+  "powershell",
+]);
+const SHELL_WRAPPERS = new Set(["sudo", "env", "command"]);
+const PS_EXEC_BINS = new Set(["iex", "invoke-expression"]);
 const RISKY_PORTS = new Set([22, 23, 3389, 5432, 3306, 6379, 27017, 2375, 2376]);
 
 function extractRegistry(imageRef) {
@@ -58,25 +74,103 @@ function stripLeadingFlags(args) {
 }
 
 /**
- * O(N) zero-copy curl/wget piped-to-shell detector without whole-string lowercasing or regex backtracking.
+ * O(1) bounded token inspector for pipe RHS: detects optional `sudo/env/command` wrappers
+ * followed by a shell/script interpreter or PowerShell `iex` — zero nested regex quantifiers.
+ */
+function classifyPipeRhs(rhs) {
+  const len = rhs.length;
+  let i = 0;
+  let sawWrapper = false;
+  for (let tokCount = 0; tokCount < 10 && i < len; tokCount++) {
+    while (i < len && (rhs.charCodeAt(i) === 32 || rhs.charCodeAt(i) === 9)) i++;
+    if (i >= len) break;
+    const start = i;
+    while (i < len) {
+      const c = rhs.charCodeAt(i);
+      if (c <= 32 || c === 59 || c === 38 || c === 124 || c === 41) break; // ws ; & | )
+      i++;
+    }
+    if (i === start) break;
+    const tok = rhs.slice(start, i);
+    const low = tok.toLowerCase();
+    if (SHELL_WRAPPERS.has(low)) {
+      sawWrapper = true;
+      continue;
+    }
+    if (sawWrapper && low.charCodeAt(0) === 45 && low.length <= 24) {
+      // Wrapper flag such as `sudo -E` or `env -S`
+      continue;
+    }
+    if (sawWrapper && low.includes("=")) {
+      // `env FOO=bar bash`
+      continue;
+    }
+    const base = low.includes("/") ? low.slice(low.lastIndexOf("/") + 1) : low;
+    if (SHELL_INTERPRETERS.has(base)) return "shell";
+    if (PS_EXEC_BINS.has(base)) return "powershell";
+    return null;
+  }
+  return null;
+}
+
+/**
+ * O(N) zero-copy piped/direct remote execution detector (`curl|sh`, `wget|bash`,
+ * `curl|sudo -E bash`, `curl|python3`, `bash <(curl ...)`, `eval "$(curl ...)"`, `irm|iex`).
+ * Guaranteed linear time without whole-string lowercasing or regex backtracking.
  */
 function hasPipeToShell(text) {
+  // 1) Pipe-based remote execution: `curl|sh`, `wget|sudo -E bash`, `irm ... | iex`
   let pipePos = text.indexOf("|");
-  if (pipePos === -1) return false;
   while (pipePos !== -1) {
+    // Ignore logical OR `||`
+    if (text.charCodeAt(pipePos + 1) === 124) {
+      pipePos = text.indexOf("|", pipePos + 2);
+      continue;
+    }
     let r = pipePos + 1;
     while (r < text.length && (text.charCodeAt(r) === 32 || text.charCodeAt(r) === 9)) r++;
-    const rhs = text.slice(r, Math.min(text.length, r + 48));
-    if (SHELL_BIN_RE.test(rhs)) {
-      const winStart = Math.max(0, pipePos - 240);
+    const rhs = text.slice(r, Math.min(text.length, r + 96));
+    const kind = classifyPipeRhs(rhs);
+    if (kind !== null) {
+      const winStart = Math.max(0, pipePos - 260);
       const prevPipe = text.lastIndexOf("|", pipePos - 1);
       const prevNl = text.lastIndexOf("\n", pipePos - 1);
       const start = Math.max(winStart, prevPipe + 1, prevNl + 1);
       const lhs = text.slice(start, pipePos);
-      if (/\b(?:curl|wget)\b/i.test(lhs)) return true;
+      if (kind === "shell" && /\b(?:curl|wget|fetch|lwp-download)\b/i.test(lhs)) return true;
+      if (kind === "powershell" && /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget)\b/i.test(lhs)) {
+        return true;
+      }
     }
     pipePos = text.indexOf("|", pipePos + 1);
   }
+
+  // 2) Process substitution: `bash <(curl -fsSL ...)` / `source <(wget -qO- ...)`
+  let psPos = text.indexOf("<(");
+  while (psPos !== -1) {
+    const lhs = text.slice(Math.max(0, psPos - 64), psPos);
+    const rhs = text.slice(psPos + 2, Math.min(text.length, psPos + 64));
+    if (
+      /(?:^|[;&|\s])(?:(?:\/(?:usr\/(?:local\/)?)?bin\/)?(?:sh|bash|zsh|ash|dash|ksh)|source|\.)\s*$/i.test(lhs) &&
+      /^\s*(?:curl|wget|fetch)\b/i.test(rhs)
+    ) {
+      return true;
+    }
+    psPos = text.indexOf("<(", psPos + 2);
+  }
+
+  // 3) Direct eval of remote download: `eval "$(curl -fsSL ...)"` or eval `wget ...`
+  let evPos = text.indexOf("eval");
+  while (evPos !== -1) {
+    const beforeOk = evPos === 0 || !/[A-Za-z0-9_]/.test(text[evPos - 1]);
+    const afterChar = evPos + 4 < text.length ? text.charCodeAt(evPos + 4) : 0;
+    if (beforeOk && (afterChar === 32 || afterChar === 9)) {
+      const rhs = text.slice(evPos + 4, Math.min(text.length, evPos + 96));
+      if (/^\s+["']?(?:\$\(|`)\s*(?:curl|wget|fetch)\b/i.test(rhs)) return true;
+    }
+    evPos = text.indexOf("eval", evPos + 4);
+  }
+
   return false;
 }
 

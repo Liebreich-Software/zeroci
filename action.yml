@@ -1,5 +1,5 @@
 name: "ZeroCI Offline Security Audit"
-description: "Zero-egress GitHub Actions, Dockerfile & Compose security audit (26 rules, SARIF 2.1.0, zero external bins)."
+description: "Zero-egress GitHub Actions, AI-Reviewer CI, Dockerfile & Compose audit (28 rules, SARIF 2.1.0, zero external bins)."
 author: "Liebreich Software"
 branding:
   icon: "shield"

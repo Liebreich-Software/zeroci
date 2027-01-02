@@ -31,10 +31,12 @@ function parseArgs(argv) {
     policy: "",
     noRequireSha: false,
     help: false,
+    version: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") out.help = true;
+    else if (a === "-v" || a === "--version") out.version = true;
     else if (a === "--repo" || a === "-r") out.repo = requireArg(argv, ++i, a);
     else if (a === "--format" || a === "-f") out.format = requireArg(argv, ++i, a).toLowerCase();
     else if (a === "--out" || a === "-o") out.out = requireArg(argv, ++i, a);
@@ -43,7 +45,7 @@ function parseArgs(argv) {
     else if (a === "--no-require-sha") out.noRequireSha = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
-  if (!out.help) {
+  if (!out.help && !out.version) {
     if (!VALID_FORMATS.has(out.format)) {
       throw new Error(`Invalid --format '${out.format}' (expected sarif|json|md|html)`);
     }
@@ -62,9 +64,13 @@ function main() {
     process.stderr.write(`zeroci-audit: ${e.message}\n`);
     process.exit(2);
   }
+  if (args.version) {
+    process.stdout.write("1.2.1\n");
+    process.exit(0);
+  }
   if (args.help) {
     process.stdout.write(
-      "Usage: zeroci-audit [--repo .] [--format sarif|json|md|html] [--out file] [--fail-on error|warning|info|none] [--policy path] [--no-require-sha]\n"
+      "Usage: zeroci-audit [--repo .] [--format sarif|json|md|html] [--out file] [--fail-on error|warning|info|none] [--policy path] [--no-require-sha] [--version]\n"
     );
     process.exit(0);
   }

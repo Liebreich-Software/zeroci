@@ -13,7 +13,7 @@ Audit your `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-c
 3. Press `F1` (`Ctrl/Cmd+Shift+P`) and run **`ZeroCI: Open Security Studio & DAG`** to inspect findings, apply 1-click quick-fixes, or export SARIF 2.1.0.
 
 ## Free Forever (No Paywall on Core Security)
-- All **26 deterministic security rules** (`ZC-GHA-001..012`, `ZC-DKR-001..008`, `ZC-CMP-001..006`)
+- All **28 deterministic security rules** (`ZC-GHA-001..014` incl. 2027 AI-Reviewer CI supply-chain rules, `ZC-DKR-001..008`, `ZC-CMP-001..006`)
 - Inline editor diagnostics & hover remediation hints
 - **3 One-Click Quick-Fixes**: add `permissions: contents: read`, add `persist-credentials: false`, move untrusted `${{ github.event.* }}` into safe `env:`
 - Interactive offline **Security Studio** (Workflow Job DAG, permissions heatmap, Action/Image pinning inventory)

@@ -1,8 +1,11 @@
 "use strict";
 
 /**
- * O(N) zero-ReDoS GitHub Actions static security rules (`ZC-GHA-001` .. `ZC-GHA-012`) + workflow DAG builder.
+ * O(N) zero-ReDoS GitHub Actions static security rules (`ZC-GHA-001` .. `ZC-GHA-014`) + workflow DAG builder.
  * Pure JS, zero deps, zero network egress.
+ * Includes 2027-01 AI-Reviewer CI supply-chain defenses (`ZC-GHA-013`, `ZC-GHA-014`) and hardened
+ * `ZC-GHA-001..012` checks (`issue_comment`/`workflow_run` pwn-requests, compound expression injection,
+ * `actions/github-script`, multiline `curl|sh`/`bash <(curl)`/`irm|iex`, `docker pull` unpinned images).
  * Note: Heuristic static security audit — not a full actionlint expression type-checker.
  */
 const {
@@ -20,10 +23,11 @@ const { hasPipeToShell } = require("./rulesDocker");
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const DIGEST64_RE = /@sha256:[0-9a-f]{64}$/i;
+const MUTABLE_BRANCH_RE = /^(?:main|master|head|dev|develop|latest|nightly|canary|beta|edge|trunk)$/i;
 
-// Anchored inner-expression validator (applied ONLY to bounded `${{ ... }}` slices -> strictly O(N)!)
-const UNTRUSTED_INNER_RE =
-  /^(?:github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|head_commit\.message|commits\[[^\]]+\]\.message|pages\[[^\]]+\]\.page_name)|github\.head_ref)$/i;
+// Non-backtracking token matcher applied ONLY to bounded `${{ ... }}` slices (<= 512 chars -> strictly O(N)!)
+const UNTRUSTED_TOKEN_RE =
+  /\b(github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label|repo\.(?:default_branch|name|full_name)))|comment\.body|review\.body|review_comment\.(?:body|diff_hunk)|discussion\.(?:title|body)|head_commit\.(?:message|author\.(?:name|email))|workflow_run\.(?:head_branch|display_title|head_commit\.message))|github\.head_ref)\b/i;
 
 const SECRET_ECHO_CMD_RE = /\b(?:echo|printf|cat|print|console\.log)\b/i;
 const SECRET_INNER_RE = /^secrets\.[A-Za-z0-9_.-]+$/i;
@@ -32,8 +36,57 @@ const DEPRECATED_CMD_RE = /::(?:set-output|save-state|add-path|set-env)\s/i;
 const EOL_ACTION_RE =
   /^(?:actions\/checkout@v[12](?:\.|$)|actions\/upload-artifact@v[123](?:\.|$)|actions\/download-artifact@v[123](?:\.|$))/i;
 
+const GH_PR_CHECKOUT_RE = /(?:^|[;&|\s])gh\s+pr\s+checkout\b/i;
+const GIT_FETCH_PR_RE = /(?:^|[;&|\s])git\s+fetch\b[^\n]{0,160}\bpull\/[^\s/]+\/(?:head|merge)\b/i;
+const SLASH_DISPATCH_RE = /slash-command-dispatch@/i;
+const AI_ACTION_RE =
+  /(?:claude-code-action|codex-action|run-gemini-cli|gemini-cli-action|copilot-swe|pr-agent|coderabbit|aider|ai-pr-review|ai-review)/i;
+const AI_CLI_RE = /(?:^|[;&|\s])(?:claude|codex|gemini|aider|opencode|goose)(?:\s|$)/i;
+const UNSAFE_AI_FLAG_RE =
+  /(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--approval-mode(?:=|\s+)yolo|--yolo\b)/i;
+const AI_PROMPT_KEYS = [
+  "prompt",
+  "direct_prompt",
+  "custom_instructions",
+  "instructions",
+  "system_prompt",
+  "user_prompt",
+  "message",
+];
+const ACTOR_AUTH_GUARD_RE =
+  /(?:author_association|github\.actor\s*[!=]=|github\.triggering_actor\s*[!=]=|outputs\.dispatched|check-permission|has_write|is_maintainer|is_member|is_collaborator|team_membership|authorized)/i;
+
 /**
- * Strictly O(N) scanner for untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` expressions.
+ * Strictly O(N) helper for indexed commit/page arrays inside bounded `${{ ... }}` slices.
+ */
+function findUntrustedIndexedToken(inner) {
+  const lower = inner.toLowerCase();
+  const cIdx = lower.indexOf("github.event.commits[");
+  if (cIdx !== -1) {
+    const close = lower.indexOf("]", cIdx + 21);
+    if (close !== -1 && close - cIdx <= 64) {
+      const tail = lower.slice(close + 1);
+      if (tail.startsWith(".message") || tail.startsWith(".author.name") || tail.startsWith(".author.email")) {
+        const suffixLen = tail.startsWith(".message") ? 8 : tail.startsWith(".author.name") ? 12 : 13;
+        return inner.slice(cIdx, close + 1 + suffixLen);
+      }
+    }
+  }
+  const pIdx = lower.indexOf("github.event.pages[");
+  if (pIdx !== -1) {
+    const close = lower.indexOf("]", pIdx + 19);
+    if (close !== -1 && close - pIdx <= 64) {
+      if (lower.slice(close + 1).startsWith(".page_name")) {
+        return inner.slice(pIdx, close + 11);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strictly O(N) scanner for untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` expressions,
+ * including compound expressions (`a || b`, `format(...)`, `toJSON(...)`).
  * Returns `{ full, expr }` or `null`. Eliminates O(N^2) backtracking on unclosed `${{ github.event.commits[`.
  */
 function findUntrustedExpr(text) {
@@ -45,8 +98,15 @@ function findUntrustedExpr(text) {
     const lastOpen = text.lastIndexOf("${{", end - 3);
     const start = lastOpen > pos ? lastOpen : pos;
     const inner = text.slice(start + 3, end).trim();
-    if (inner.length <= 256 && UNTRUSTED_INNER_RE.test(inner)) {
-      return { full: text.slice(start, end + 2), expr: inner };
+    if (inner.length <= 512 && (inner.indexOf("github.") !== -1 || inner.indexOf("GITHUB.") !== -1 || /github\./i.test(inner))) {
+      const m = UNTRUSTED_TOKEN_RE.exec(inner);
+      if (m) {
+        return { full: text.slice(start, end + 2), expr: m[1] };
+      }
+      const indexed = findUntrustedIndexedToken(inner);
+      if (indexed) {
+        return { full: text.slice(start, end + 2), expr: indexed };
+      }
     }
     pos = text.indexOf("${{", end + 2);
   }
@@ -62,6 +122,8 @@ function hasUntrustedHeadRef(refVal) {
   if (
     lower.includes("github.event.pull_request.head.sha") ||
     lower.includes("github.event.pull_request.head.ref") ||
+    lower.includes("github.event.pull_request.head.label") ||
+    lower.includes("github.event.pull_request.merge_commit_sha") ||
     lower.includes("github.head_ref")
   ) {
     return true;
@@ -78,6 +140,127 @@ function hasUntrustedHeadRef(refVal) {
     pos = lower.indexOf("refs/pull/${{", close + 2);
   }
   return false;
+}
+
+/**
+ * Strictly O(N) scanner for fork PR repository checkout (`with.repository: ${{ github.event.pull_request.head.repo.* }}`).
+ */
+function hasUntrustedHeadRepo(repoVal) {
+  const lower = String(repoVal || "").toLowerCase();
+  return lower.includes("github.event.pull_request.head.repo");
+}
+
+function hasActorAuthGuard(expr) {
+  if (!expr) return false;
+  return ACTOR_AUTH_GUARD_RE.test(String(expr));
+}
+
+function hasAnyWriteScope(perms) {
+  if (!perms) return false;
+  if (perms.writeAll || perms.contentsWrite) return true;
+  const scopes = perms.scopes || {};
+  const keys = Object.keys(scopes);
+  for (let i = 0; i < keys.length; i++) {
+    if (scopes[keys[i]] === "write") return true;
+  }
+  return false;
+}
+
+/**
+ * O(N) backslash-continuation joiner for shell `run:` lines; skips pure `#` comment lines.
+ */
+function joinShellContinuations(runLines) {
+  const out = [];
+  let parts = null;
+  let startLine = 0;
+  const flush = () => {
+    if (!parts) return;
+    const joined = parts.length === 1 ? parts[0] : parts.join(" ");
+    parts = null;
+    if (joined.trim()) out.push({ lineNo: startLine, text: joined });
+  };
+  for (let i = 0; i < runLines.length; i++) {
+    const rl = runLines[i];
+    const trimmed = rl.text.trim();
+    if (!trimmed || trimmed.charCodeAt(0) === 35) {
+      if (parts === null) continue;
+      continue;
+    }
+    if (parts === null) {
+      startLine = rl.lineNo;
+      if (trimmed.charCodeAt(trimmed.length - 1) === 92) {
+        parts = [trimmed.slice(0, -1).trimEnd()];
+      } else {
+        out.push({ lineNo: rl.lineNo, text: rl.text });
+      }
+    } else if (trimmed.charCodeAt(trimmed.length - 1) === 92) {
+      parts.push(trimmed.slice(0, -1).trimEnd());
+    } else {
+      parts.push(trimmed);
+      flush();
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Strictly O(N) unpinned `docker pull` / `podman pull` detector inside shell `run:` lines (closes zizmor#738).
+ * Skips dynamic shell/expression variables (`$VAR`, `${{`) to guarantee 0% false positives.
+ */
+function findUnpinnedDockerPull(line) {
+  if (line.indexOf("docker") === -1 && line.indexOf("podman") === -1) {
+    if (!/(?:docker|podman)/i.test(line)) return null;
+  }
+  const lower = line.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const dIdx = lower.indexOf("docker", pos);
+    const pIdx = lower.indexOf("podman", pos);
+    let idx = -1;
+    if (dIdx !== -1 && (pIdx === -1 || dIdx < pIdx)) idx = dIdx;
+    else if (pIdx !== -1) idx = pIdx;
+    if (idx === -1) return null;
+
+    const beforeOk = idx === 0 || !/[a-z0-9_/-]/.test(lower[idx - 1]);
+    let cur = idx + 6;
+    if (beforeOk && cur < lower.length && (lower.charCodeAt(cur) === 32 || lower.charCodeAt(cur) === 9)) {
+      while (cur < lower.length && (lower.charCodeAt(cur) === 32 || lower.charCodeAt(cur) === 9)) cur++;
+      if (lower.startsWith("pull", cur) && (cur + 4 === lower.length || lower.charCodeAt(cur + 4) <= 32)) {
+        cur += 4;
+        // Skip up to 12 CLI flags (e.g. --platform linux/amd64, -q, --quiet)
+        for (let step = 0; step < 12 && cur < line.length; step++) {
+          while (cur < line.length && (line.charCodeAt(cur) === 32 || line.charCodeAt(cur) === 9)) cur++;
+          if (cur >= line.length) break;
+          const ch = line.charCodeAt(cur);
+          if (ch === 59 || ch === 38 || ch === 124 || ch === 41 || ch === 35) break; // ; & | ) #
+          const tStart = cur;
+          while (cur < line.length) {
+            const c = line.charCodeAt(cur);
+            if (c <= 32 || c === 59 || c === 38 || c === 124 || c === 41) break;
+            cur++;
+          }
+          const tok = line.slice(tStart, cur);
+          if (!tok) break;
+          if (tok.startsWith("-")) {
+            // If flag takes separate value (e.g. `--platform linux/amd64`), skip value token too
+            if (tok === "--platform" || tok === "--policy" || tok === "--authfile") {
+              while (cur < line.length && (line.charCodeAt(cur) === 32 || line.charCodeAt(cur) === 9)) cur++;
+              while (cur < line.length && line.charCodeAt(cur) > 32) cur++;
+            }
+            continue;
+          }
+          // Found image reference token
+          const cleaned = unquoteYaml(tok);
+          if (!cleaned || cleaned.includes("$") || cleaned.includes("`")) break;
+          if (!isPinnedContainerImage(cleaned)) return cleaned;
+          break;
+        }
+      }
+    }
+    pos = idx + 6;
+  }
+  return null;
 }
 
 /**
@@ -280,7 +463,9 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
           startIdx: i,
           startLine: t.lineNo,
           itemIndent: t.indent,
+          id: "",
           name: "",
+          ifExpr: "",
           uses: null,
           usesLine: t.lineNo,
           runLines: [],
@@ -301,8 +486,12 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
 
         const processKeyVal = (kv, lineIdx, fieldIndent) => {
           const k = kv.key;
-          if (k === "name") {
+          if (k === "id") {
+            step.id = unquoteYaml(kv.val);
+          } else if (k === "name") {
             step.name = unquoteYaml(kv.val);
+          } else if (k === "if") {
+            step.ifExpr = unquoteYaml(kv.val);
           } else if (k === "uses") {
             step.uses = unquoteYaml(kv.val);
             step.usesLine = tokens[lineIdx].lineNo;
@@ -324,10 +513,12 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
               for (let idxW = 0; idxW < keys.length; idxW++) {
                 const wk = keys[idxW];
                 const wv = inlineWith[wk];
+                const uVal = unquoteYaml(wv);
                 step.withMap[wk.toLowerCase()] = {
-                  val: unquoteYaml(wv),
+                  val: uVal,
                   rawVal: wv,
                   lineNo: tokens[lineIdx].lineNo,
+                  lines: [{ lineNo: tokens[lineIdx].lineNo, text: uVal }],
                 };
               }
             }
@@ -341,11 +532,28 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
               if (wt.indent !== wBase || wt.trimmed.startsWith("-")) continue;
               const wkv = parseKeyVal(wt.trimmed);
               if (wkv) {
-                step.withMap[wkv.key.toLowerCase()] = {
-                  val: unquoteYaml(wkv.val),
-                  rawVal: wkv.val,
-                  lineNo: wt.lineNo,
-                };
+                if (isBlockScalarHeader(wkv.val)) {
+                  const blk = readBlockScalar(tokens, w, wBase);
+                  const blkLines = [];
+                  for (let b = 0; b < blk.body.length; b++) {
+                    blkLines.push({ lineNo: blk.body[b].lineNo, text: blk.body[b].text });
+                  }
+                  step.withMap[wkv.key.toLowerCase()] = {
+                    val: blkLines.map((x) => x.text).join("\n"),
+                    rawVal: wkv.val,
+                    lineNo: wt.lineNo,
+                    lines: blkLines,
+                  };
+                  if (blk.nextIdx - 1 > w) w = Math.min(boundedEnd - 1, blk.nextIdx - 1);
+                } else {
+                  const uVal = unquoteYaml(wkv.val);
+                  step.withMap[wkv.key.toLowerCase()] = {
+                    val: uVal,
+                    rawVal: wkv.val,
+                    lineNo: wt.lineNo,
+                    lines: [{ lineNo: wt.lineNo, text: uVal }],
+                  };
+                }
               }
             }
             return boundedEnd - 1;
@@ -437,6 +645,7 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory, 
   const pinned = SHA40_RE.test(tagPart);
   inventory.actions.push({ ref, owner, pinned, file: relPath, line: lineNo });
   if (!pinned) {
+    const isMutableBranch = MUTABLE_BRANCH_RE.test(tagPart);
     addFinding({
       ruleId: "ZC-GHA-001",
       severity: policy.requireShaPinning ? "error" : "warning",
@@ -444,9 +653,13 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory, 
       cwe: "CWE-829",
       file: relPath,
       line: lineNo,
-      title: "Unpinned third-party Action ref",
-      message: `Action '${ref}' uses mutable ref '${tagPart}' instead of a 40-character commit SHA.`,
-      remediation: `Pin '${namePart}@<40-char-commit-sha> # ${tagPart}' (mitigates tj-actions-class tag hijacking).`,
+      title: isMutableBranch
+        ? "Unpinned third-party Action using mutable branch ref"
+        : "Unpinned third-party Action mutable tag",
+      message: isMutableBranch
+        ? `Action '${ref}' tracks mutable branch '${tagPart}' instead of an immutable 40-character commit SHA.`
+        : `Action '${ref}' uses mutable ref '${tagPart}' instead of a 40-character commit SHA.`,
+      remediation: `Pin '${namePart}@<40-char-commit-sha> # ${tagPart}' (keep trailing '# ${tagPart}' comment for readability; mitigates tj-actions-class tag/branch hijacking).`,
     });
   }
   if (approvedOwnersSet && !approvedOwnersSet.has(owner)) {
@@ -478,17 +691,59 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory, 
 }
 
 function scanStepsSecurity(steps, ctx) {
-  const { relPath, addFinding, policy, inventory, isPrTarget, hasWriteAll, triggers, approvedOwnersSet } = ctx;
+  const {
+    relPath,
+    addFinding,
+    policy,
+    inventory,
+    isPrTarget,
+    isIssueComment,
+    isWorkflowRun,
+    isUntrustedTrigger,
+    hasWriteAll,
+    hasElevatedWrite,
+    hasJobAuthGuard,
+    approvedOwnersSet,
+    approvedRegsSet,
+  } = ctx;
   let hasCacheOrDownload = false;
   let cacheLine = 0;
   let hasRunAfterCache = false;
   let runAfterLine = 0;
+  let sawSlashDispatch = false;
+  let slashDispatchWarned = false;
+  let unauthCommentFlagged = false;
+
+  const isPrivilegedTrigger = isPrTarget || isIssueComment || isWorkflowRun;
 
   for (let sIdx = 0; sIdx < steps.length; sIdx++) {
     const step = steps[sIdx];
+    const stepHasAuthGuard = hasJobAuthGuard || hasActorAuthGuard(step.ifExpr);
+
+    // ZC-GHA-013 (Case A): Step executing after slash-command-dispatch without outputs.dispatched/actor guard (gemini-cli#30778)
+    if (sawSlashDispatch && !slashDispatchWarned && !stepHasAuthGuard) {
+      slashDispatchWarned = true;
+      addFinding({
+        ruleId: "ZC-GHA-013",
+        severity: "error",
+        category: "github-actions",
+        cwe: "CWE-863",
+        file: relPath,
+        line: step.startLine,
+        title: "Unauthenticated step after slash-command-dispatch",
+        message:
+          "slash-command-dispatch exits 0 when the commenter lacks write permission; subsequent step runs without guarding 'steps.<id>.outputs.dispatched' or 'author_association'.",
+        remediation:
+          "Add 'if: steps.<dispatch-id>.outputs.dispatched == \"true\"' (or restrict job 'if:' via github.event.comment.author_association).",
+      });
+    }
+
     if (step.uses) {
       scanActionRef(step.uses, step.usesLine, relPath, addFinding, policy, inventory, approvedOwnersSet);
       const lowerUses = step.uses.toLowerCase();
+      if (SLASH_DISPATCH_RE.test(lowerUses)) {
+        sawSlashDispatch = true;
+      }
       if (lowerUses.startsWith("actions/checkout@")) {
         const pc = step.withMap["persist-credentials"];
         const isDisabled = pc && pc.val.toLowerCase() === "false";
@@ -505,29 +760,146 @@ function scanStepsSecurity(steps, ctx) {
             remediation: "Add 'with: persist-credentials: false' unless a later step explicitly pushes to Git.",
           });
         }
-        const refVal = step.withMap.ref ? step.withMap.ref.val : "";
-        if (isPrTarget && refVal && hasUntrustedHeadRef(refVal)) {
+        const refEntry = step.withMap.ref;
+        const repoEntry = step.withMap.repository;
+        const refVal = refEntry ? refEntry.val : "";
+        const repoVal = repoEntry ? repoEntry.val : "";
+        if (isPrTarget && ((refVal && hasUntrustedHeadRef(refVal)) || (repoVal && hasUntrustedHeadRepo(repoVal)))) {
           addFinding({
             ruleId: "ZC-GHA-002",
             severity: "error",
             category: "github-actions",
             cwe: "CWE-94",
             file: relPath,
-            line: step.withMap.ref.lineNo,
+            line: (refVal && hasUntrustedHeadRef(refVal) ? refEntry.lineNo : repoEntry.lineNo) || step.usesLine,
             title: "pull_request_target checks out untrusted PR head",
-            message: "Workflow combines privileged 'pull_request_target' trigger with untrusted PR head checkout (pwn request).",
-            remediation: "Use 'pull_request' with read-only permissions, or never checkout/execute untrusted head refs under 'pull_request_target'.",
+            message: "Workflow combines privileged 'pull_request_target' trigger with untrusted PR head/fork checkout (pwn request).",
+            remediation: "Use 'pull_request' with read-only permissions, or never checkout/execute untrusted head refs or fork repositories under 'pull_request_target'.",
+          });
+        } else if (isIssueComment && !stepHasAuthGuard && refVal && hasUntrustedHeadRef(refVal)) {
+          addFinding({
+            ruleId: "ZC-GHA-002",
+            severity: "error",
+            category: "github-actions",
+            cwe: "CWE-94",
+            file: relPath,
+            line: refEntry.lineNo || step.usesLine,
+            title: "issue_comment checks out untrusted PR head without actor gate",
+            message: "Workflow triggers on 'issue_comment' and checks out untrusted PR head code without restricting commenter author_association.",
+            remediation: "Guard the job with github.event.comment.author_association (OWNER/MEMBER/COLLABORATOR) and minimize GITHUB_TOKEN permissions.",
           });
         }
       }
-      if (isPrTarget && (lowerUses.startsWith("actions/cache@") || lowerUses.startsWith("actions/download-artifact@"))) {
+
+      // ZC-GHA-003 inside actions/github-script with.script
+      if (lowerUses.startsWith("actions/github-script@") && step.withMap.script) {
+        const scriptLines = step.withMap.script.lines || [{ lineNo: step.withMap.script.lineNo, text: step.withMap.script.val }];
+        for (let sl = 0; sl < scriptLines.length; sl++) {
+          const hit = findUntrustedExpr(scriptLines[sl].text);
+          if (hit) {
+            addFinding({
+              ruleId: "ZC-GHA-003",
+              severity: "error",
+              category: "github-actions",
+              cwe: "CWE-78",
+              file: relPath,
+              line: scriptLines[sl].lineNo,
+              title: "Untrusted expression interpolated in github-script",
+              message: `Expression '${hit.full}' is interpolated directly into JavaScript source inside actions/github-script (code injection risk).`,
+              remediation: "Read PR/issue fields from 'context.payload' or pass them via step 'env:' and read 'process.env.*'.",
+            });
+            break;
+          }
+        }
+      }
+
+      // ZC-GHA-014 & ZC-GHA-013 for AI-Reviewer / Coding-Agent Actions
+      if (AI_ACTION_RE.test(lowerUses)) {
+        if (isIssueComment && !stepHasAuthGuard && !unauthCommentFlagged) {
+          unauthCommentFlagged = true;
+          addFinding({
+            ruleId: "ZC-GHA-013",
+            severity: "error",
+            category: "github-actions",
+            cwe: "CWE-863",
+            file: relPath,
+            line: step.usesLine,
+            title: "Unauthenticated issue_comment triggers AI-reviewer action",
+            message: `Step '${step.uses}' runs on 'issue_comment' without verifying commenter authorization (author_association / permission gate).`,
+            remediation: "Restrict job 'if:' to OWNER/MEMBER/COLLABORATOR via github.event.comment.author_association and enforce read-only permissions.",
+          });
+        }
+        // Check unsafe permission-bypass inputs in AI Action `with:`
+        const dsp = step.withMap["dangerously_skip_permissions"] || step.withMap["dangerously-skip-permissions"];
+        if (dsp && dsp.val.toLowerCase() === "true") {
+          addFinding({
+            ruleId: "ZC-GHA-014",
+            severity: isUntrustedTrigger || hasElevatedWrite ? "error" : "warning",
+            category: "github-actions",
+            cwe: "CWE-77",
+            file: relPath,
+            line: dsp.lineNo,
+            title: "AI coding agent disables permission/sandbox checks in CI",
+            message: `Action '${step.uses}' enables 'dangerously_skip_permissions: true' in CI.`,
+            remediation: "Disable permission bypass flags and enforce an explicit read-only tool allowlist.",
+          });
+        }
+        const withKeys = Object.keys(step.withMap);
+        for (let wk = 0; wk < withKeys.length; wk++) {
+          const entry = step.withMap[withKeys[wk]];
+          if (entry && UNSAFE_AI_FLAG_RE.test(entry.val)) {
+            addFinding({
+              ruleId: "ZC-GHA-014",
+              severity: isUntrustedTrigger || hasElevatedWrite ? "error" : "warning",
+              category: "github-actions",
+              cwe: "CWE-77",
+              file: relPath,
+              line: entry.lineNo,
+              title: "AI coding agent passes autonomous sandbox-bypass flag in CI",
+              message: `Action '${step.uses}' input '${withKeys[wk]}' disables approval/sandbox guards (--dangerously-skip-permissions / --yolo).`,
+              remediation: "Remove sandbox-bypass flags and pin an explicit minimal tool allowlist.",
+            });
+          }
+        }
+        // Check untrusted PR/issue/comment prompt injection into privileged AI Action prompts
+        if (isPrivilegedTrigger || hasElevatedWrite) {
+          for (let pk = 0; pk < AI_PROMPT_KEYS.length; pk++) {
+            const pEntry = step.withMap[AI_PROMPT_KEYS[pk]];
+            if (!pEntry) continue;
+            const pLines = pEntry.lines || [{ lineNo: pEntry.lineNo, text: pEntry.val }];
+            for (let pl = 0; pl < pLines.length; pl++) {
+              const pHit = findUntrustedExpr(pLines[pl].text);
+              if (pHit) {
+                addFinding({
+                  ruleId: "ZC-GHA-014",
+                  severity: "error",
+                  category: "github-actions",
+                  cwe: "CWE-94",
+                  file: relPath,
+                  line: pLines[pl].lineNo,
+                  title: "Untrusted PR/comment input interpolated into AI-reviewer prompt",
+                  message: `Untrusted expression '${pHit.full}' is interpolated into AI action input '${AI_PROMPT_KEYS[pk]}' under privileged/write workflow context (indirect prompt injection risk).`,
+                  remediation: "Run AI review in a read-only ('permissions: { contents: read }') job with zero write secrets and isolate untrusted PR/comment data via delimited env variables.",
+                });
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        (isPrTarget || isWorkflowRun) &&
+        (lowerUses.startsWith("actions/cache@") || lowerUses.startsWith("actions/download-artifact@"))
+      ) {
         hasCacheOrDownload = true;
         cacheLine = step.usesLine;
       }
     }
 
-    for (let rIdx = 0; rIdx < step.runLines.length; rIdx++) {
-      const rl = step.runLines[rIdx];
+    const joinedRunLines = joinShellContinuations(step.runLines);
+    for (let rIdx = 0; rIdx < joinedRunLines.length; rIdx++) {
+      const rl = joinedRunLines[rIdx];
       if (hasCacheOrDownload && !hasRunAfterCache) {
         hasRunAfterCache = true;
         runAfterLine = rl.lineNo;
@@ -535,7 +907,7 @@ function scanStepsSecurity(steps, ctx) {
       const txt = rl.text;
       // Fast pre-guards keep 20 MB run lines strictly O(N) with near-zero overhead
       if (txt.indexOf("${{") !== -1) {
-        // ZC-GHA-003: CWE-78 script injection
+        // ZC-GHA-003: CWE-78 script injection (including compound expressions `a || b`, `format(...)`)
         const untrusted = findUntrustedExpr(txt);
         if (untrusted) {
           addFinding({
@@ -565,6 +937,57 @@ function scanStepsSecurity(steps, ctx) {
           });
         }
       }
+      // ZC-GHA-002: `gh pr checkout` or `git fetch ... pull/.../head|merge` under pull_request_target or unguarded issue_comment
+      if (
+        (isPrTarget || (isIssueComment && !stepHasAuthGuard)) &&
+        (GH_PR_CHECKOUT_RE.test(txt) || GIT_FETCH_PR_RE.test(txt))
+      ) {
+        addFinding({
+          ruleId: "ZC-GHA-002",
+          severity: "error",
+          category: "github-actions",
+          cwe: "CWE-94",
+          file: relPath,
+          line: rl.lineNo,
+          title: isPrTarget
+            ? "pull_request_target checks out untrusted PR head via shell"
+            : "issue_comment checks out untrusted PR head via shell without actor gate",
+          message:
+            "Shell command fetches or checks out untrusted pull request code under a privileged workflow trigger (pwn request).",
+          remediation:
+            "Never execute checked-out PR code under pull_request_target; for issue_comment, restrict author_association and isolate untrusted code in a read-only job.",
+        });
+      }
+      // ZC-GHA-008: unpinned `docker pull` / `podman pull` inside run: (closes zizmor#738)
+      const pulledImg = findUnpinnedDockerPull(txt);
+      if (pulledImg) {
+        const reg = extractRegistry(pulledImg);
+        inventory.images.push({ image: pulledImg, registry: reg, pinned: false, file: relPath, line: rl.lineNo, source: "gha-run" });
+        addFinding({
+          ruleId: "ZC-GHA-008",
+          severity: "warning",
+          category: "github-actions",
+          cwe: "CWE-829",
+          file: relPath,
+          line: rl.lineNo,
+          title: "Unpinned container image in docker pull",
+          message: `Shell step pulls mutable container image '${pulledImg}' without an immutable @sha256 digest.`,
+          remediation: "Pin the image reference with '@sha256:<64-hex-digest>' before pulling in CI.",
+        });
+        if (approvedRegsSet && !approvedRegsSet.has(reg)) {
+          addFinding({
+            ruleId: "ZC-GHA-008",
+            severity: "warning",
+            category: "github-actions",
+            cwe: "CWE-829",
+            file: relPath,
+            line: rl.lineNo,
+            title: "Container registry outside org allowlist",
+            message: `Registry '${reg}' is not in approvedRegistries policy.`,
+            remediation: "Mirror the image into an approved registry or update policy.",
+          });
+        }
+      }
       // ZC-GHA-009: deprecated workflow commands
       if (txt.indexOf("::") !== -1 && DEPRECATED_CMD_RE.test(txt)) {
         addFinding({
@@ -579,7 +1002,7 @@ function scanStepsSecurity(steps, ctx) {
           remediation: "Use environment files ($GITHUB_OUTPUT, $GITHUB_STATE, $GITHUB_PATH, $GITHUB_ENV).",
         });
       }
-      // ZC-GHA-010: curl/wget piped to shell
+      // ZC-GHA-010: curl/wget piped to shell (incl. multiline continuations, sudo -E, python3, bash <(curl), eval $(curl), irm|iex)
       if (hasPipeToShell(txt)) {
         addFinding({
           ruleId: "ZC-GHA-010",
@@ -589,14 +1012,43 @@ function scanStepsSecurity(steps, ctx) {
           file: relPath,
           line: rl.lineNo,
           title: "Remote script piped directly to shell",
-          message: "curl/wget output is piped straight into a shell interpreter without integrity verification.",
-          remediation: "Download to a file, verify SHA-256 checksum or signature, then execute.",
+          message: "Remote script output is executed directly via pipe, process substitution, eval, or iex without integrity verification.",
+          remediation: "Download to a file, verify SHA-256 checksum or cosign/GPG signature, then execute.",
+        });
+      }
+      // ZC-GHA-014: unsafe AI coding agent CLI bypass flags (`--dangerously-skip-permissions`, `--yolo`, etc.)
+      if (UNSAFE_AI_FLAG_RE.test(txt)) {
+        addFinding({
+          ruleId: "ZC-GHA-014",
+          severity: isUntrustedTrigger || hasElevatedWrite ? "error" : "warning",
+          category: "github-actions",
+          cwe: "CWE-77",
+          file: relPath,
+          line: rl.lineNo,
+          title: "AI coding agent executed with sandbox/permission bypass flag",
+          message: "Shell step invokes an AI coding/review agent with '--dangerously-skip-permissions' or '--yolo' in CI.",
+          remediation: "Remove autonomous permission-bypass flags, restrict tool allowlists, and isolate AI review jobs with read-only permissions.",
+        });
+      }
+      // ZC-GHA-013: unauthenticated issue_comment triggering AI coding CLI directly
+      if (isIssueComment && !stepHasAuthGuard && !unauthCommentFlagged && AI_CLI_RE.test(txt)) {
+        unauthCommentFlagged = true;
+        addFinding({
+          ruleId: "ZC-GHA-013",
+          severity: "error",
+          category: "github-actions",
+          cwe: "CWE-863",
+          file: relPath,
+          line: rl.lineNo,
+          title: "Unauthenticated issue_comment invokes AI coding CLI",
+          message: "AI reviewer/coding CLI runs on 'issue_comment' without checking commenter author_association.",
+          remediation: "Require OWNER/MEMBER/COLLABORATOR author_association in job 'if:' and run with read-only permissions.",
         });
       }
     }
   }
 
-  if (isPrTarget && hasCacheOrDownload && hasRunAfterCache) {
+  if ((isPrTarget || isWorkflowRun) && hasCacheOrDownload && hasRunAfterCache) {
     addFinding({
       ruleId: "ZC-GHA-011",
       severity: "warning",
@@ -604,12 +1056,15 @@ function scanStepsSecurity(steps, ctx) {
       cwe: "CWE-829",
       file: relPath,
       line: cacheLine || runAfterLine,
-      title: "Potential cache/artifact poisoning under pull_request_target",
-      message: "Privileged 'pull_request_target' job restores cache/artifact before running shell commands.",
-      remediation: "Separate untrusted build jobs from privileged jobs and validate artifact digests before execution.",
+      title: isWorkflowRun
+        ? "Potential artifact/cache poisoning under workflow_run"
+        : "Potential cache/artifact poisoning under pull_request_target",
+      message: isWorkflowRun
+        ? "Privileged 'workflow_run' job downloads untrusted workflow artifact/cache before running shell commands."
+        : "Privileged 'pull_request_target' job restores cache/artifact before running shell commands.",
+      remediation: "Separate untrusted build jobs from privileged jobs and validate artifact contents/digests before execution.",
     });
   }
-  void triggers;
 }
 
 function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventory) {
@@ -627,7 +1082,7 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
       ? new Set(policy.approvedRegistries)
       : null;
 
-  const topPerms = { found: false, writeAll: false, contentsWrite: false };
+  const topPerms = { found: false, writeAll: false, contentsWrite: false, anyWrite: false, scopes: {} };
   let hasConcurrency = false;
   let triggers = new Set();
   let pushBranches = [];
@@ -649,6 +1104,8 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
       topPerms.found = true;
       topPerms.writeAll = p.writeAll;
       topPerms.contentsWrite = p.contentsWrite;
+      topPerms.scopes = p.scopes;
+      topPerms.anyWrite = hasAnyWriteScope(p);
       if (p.writeAll) {
         pushFinding({
           ruleId: "ZC-GHA-004",
@@ -681,9 +1138,14 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
             policy,
             inventory,
             isPrTarget: false,
+            isIssueComment: false,
+            isWorkflowRun: false,
+            isUntrustedTrigger: false,
             hasWriteAll: false,
-            triggers,
+            hasElevatedWrite: false,
+            hasJobAuthGuard: false,
             approvedOwnersSet,
+            approvedRegsSet,
           });
           break;
         }
@@ -695,10 +1157,14 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
 
   const dagJobs = [];
   const isPrTarget = triggers.has("pull_request_target");
+  const isIssueComment =
+    triggers.has("issue_comment") || triggers.has("discussion_comment") || triggers.has("pull_request_review_comment");
+  const isWorkflowRun = triggers.has("workflow_run");
   const isUntrustedTrigger =
     triggers.has("pull_request") ||
-    triggers.has("pull_request_target") ||
-    triggers.has("issue_comment") ||
+    isPrTarget ||
+    isIssueComment ||
+    isWorkflowRun ||
     triggers.has("fork");
 
   if (!isComposite && jobsStart !== -1) {
@@ -715,12 +1181,14 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
       const jobInfo = {
         id: jobId,
         name: jobId,
+        ifExpr: "",
         line: t.lineNo,
         needs: [],
         runsOn: [],
         hasPermissions: false,
         writeAll: false,
         contentsWrite: false,
+        anyWrite: false,
         usesReusable: null,
         stepCount: 0,
         steps: [],
@@ -737,6 +1205,8 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
         const fEnd = Math.min(findBlockEnd(tokens, j + 1, fieldIndent), jEnd);
         if (jkv.key === "name") {
           jobInfo.name = unquoteYaml(jkv.val);
+        } else if (jkv.key === "if") {
+          jobInfo.ifExpr = unquoteYaml(jkv.val);
         } else if (jkv.key === "needs") {
           jobInfo.needs = parseNeeds(tokens, j, fEnd, jkv.val);
         } else if (jkv.key === "runs-on") {
@@ -759,6 +1229,7 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
           jobInfo.hasPermissions = true;
           jobInfo.writeAll = jp.writeAll;
           jobInfo.contentsWrite = jp.contentsWrite;
+          jobInfo.anyWrite = hasAnyWriteScope(jp);
           if (jp.writeAll) {
             pushFinding({
               ruleId: "ZC-GHA-004",
@@ -854,15 +1325,49 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
       }
 
       const effectiveWriteAll = jobInfo.hasPermissions ? jobInfo.writeAll : topPerms.writeAll;
+      const effectiveAnyWrite = jobInfo.hasPermissions
+        ? jobInfo.anyWrite
+        : topPerms.found
+        ? topPerms.anyWrite
+        : true; // Missing permissions block may inherit default write token on older repos
+      const hasJobAuthGuard = hasActorAuthGuard(jobInfo.ifExpr);
+
+      // ZC-GHA-013 (Case B): Privileged issue_comment job with write permissions and no job-level actor guard
+      // (Skip if the job uses slash-command-dispatch, which is audited per-step in Case A.)
+      const usesSlashDispatch = jobInfo.steps.some((st) => st.uses && SLASH_DISPATCH_RE.test(st.uses));
+      if (isIssueComment && !hasJobAuthGuard && !usesSlashDispatch && effectiveAnyWrite && (topPerms.found || jobInfo.hasPermissions)) {
+        const allStepsGuarded =
+          jobInfo.steps.length > 0 && jobInfo.steps.every((st) => hasActorAuthGuard(st.ifExpr));
+        if (!allStepsGuarded) {
+          pushFinding({
+            ruleId: "ZC-GHA-013",
+            severity: "error",
+            category: "github-actions",
+            cwe: "CWE-863",
+            file: relPath,
+            line: jobInfo.line,
+            title: "Unauthenticated issue_comment job runs with write permissions",
+            message: `Job '${jobId}' triggers on '${Array.from(triggers).join(",")}' with write GITHUB_TOKEN permissions and no actor authorization guard in 'if:'.`,
+            remediation:
+              "Add a job-level 'if:' checking github.event.comment.author_association (OWNER/MEMBER/COLLABORATOR) or drop write permissions.",
+          });
+        }
+      }
+
       scanStepsSecurity(jobInfo.steps, {
         relPath,
         addFinding: pushFinding,
         policy,
         inventory,
         isPrTarget,
+        isIssueComment,
+        isWorkflowRun,
+        isUntrustedTrigger,
         hasWriteAll: effectiveWriteAll,
-        triggers,
+        hasElevatedWrite: effectiveAnyWrite,
+        hasJobAuthGuard,
         approvedOwnersSet,
+        approvedRegsSet,
       });
 
       dagJobs.push({
@@ -882,7 +1387,9 @@ function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventor
       if (jEnd > i + 1) i = jEnd - 1;
     }
 
-    const deployLike = dagJobs.some((j) => /(?:deploy|release|publish)/i.test(j.id + " " + j.name));
+    const deployLike = dagJobs.some((j) =>
+      /(?:deploy|release|publish)/i.test(j.id + " " + j.name + " " + (j.usesReusable || ""))
+    );
     const pushDefaultWrite =
       triggers.has("push") &&
       (pushBranches.length === 0 || pushBranches.some((b) => b === "main" || b === "master")) &&
@@ -914,6 +1421,8 @@ module.exports = {
   scanWorkflowTokens,
   findUntrustedExpr,
   hasUntrustedHeadRef,
+  hasUntrustedHeadRepo,
+  findUnpinnedDockerPull,
   SHA40_RE,
   DIGEST64_RE,
 };

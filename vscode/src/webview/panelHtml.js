@@ -250,7 +250,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
     <div class="logo">ZC</div>
     <div>
       <h1>ZeroCI — Offline CI/CD &amp; Container Security Studio</h1>
-      <div class="sub">${escapeHtml(report.rootName)} · 0 egress · 0 external binaries · 26 deterministic rules</div>
+      <div class="sub">${escapeHtml(report.rootName)} · 0 egress · 0 external binaries · 28 deterministic rules</div>
     </div>
   </div>
   <div class="top-actions">
@@ -344,7 +344,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px
     </div>
     <div class="card">
       <h2>Offline Ed25519 License &amp; Managed Policy <span class="sub">kid: lb-ed25519-50b16adf70182856 · § 19 UStG</span></h2>
-      <div class="sub">All 26 rules, quick-fixes, DAG Studio, IDE SARIF 2.1.0, and the Apache-2.0 CLI/GitHub Action are <strong>FREE FOREVER</strong>. Optional paid offline JWT licenses unlock IDE governance packs:</div>
+      <div class="sub">All 28 rules, quick-fixes, DAG Studio, IDE SARIF 2.1.0, and the Apache-2.0 CLI/GitHub Action are <strong>FREE FOREVER</strong>. Optional paid offline JWT licenses unlock IDE governance packs:</div>
       <div class="pricing">
         <div class="price-card"><strong>Dev Pro</strong><div class="price-num">€19</div><div class="sub">IDE Markdown &amp; HTML executive reports (1 yr JWT).</div></div>
         <div class="price-card"><strong>Team (≤15 seats)</strong><div class="price-num">€49</div><div class="sub">IDE JSON SHA-256 evidence manifests &amp; owner allow-lists.</div></div>

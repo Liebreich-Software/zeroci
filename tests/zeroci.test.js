@@ -2,7 +2,7 @@
 
 /**
  * Hostile end-to-end & anti-false-positive test suite for ZeroCI.
- * Covers all 26 rules, secret masking, 3 quick-fixes, path-jail symlink escapes,
+ * Covers all 28 rules, secret masking, 3 quick-fixes, path-jail symlink escapes,
  * action.yml fail-path rc=1 + GITHUB_OUTPUT, static zero-egress audit,
  * nonce CSP + XSS escaping, Ed25519 JWT license verifier, and mock VS Code wiring.
  */
@@ -939,5 +939,229 @@ test("15. P07 v1.2.0: O(N) zero-ReDoS adversarial inputs, 20MB streaming EOF det
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("16. v1.2.1 2027-01 AI-Reviewer CI Supply-Chain Attacks (RED->GREEN, SARIF, Quick-Fix & O(N) ReDoS proof)", () => {
+  const dir = makeTempDir("zc-v121-ai-");
+  try {
+    // (1) Real 2027-01 AI-reviewer workflow reproducing torch-spyre#1468/#1852 + megalinter#10252 + zizmor#738/#1619
+    writeFile(
+      dir,
+      ".github/workflows/claude-review-vuln.yml",
+      [
+        "name: AI PR Review",
+        "on:",
+        "  issue_comment:",
+        "    types: [created]",
+        "permissions:",
+        "  contents: write",
+        "  pull-requests: write",
+        "jobs:",
+        "  review:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - name: Checkout PR via gh",
+        `        uses: actions/checkout@${SHA_PIN} # v4`,
+        "        with:",
+        "          persist-credentials: false",
+        "      - name: Fetch untrusted PR head and bootstrap AI CLI",
+        "        run: |",
+        "          gh pr checkout ${{ github.event.issue.number }}",
+        '          echo "Summary: ${{ github.event.pull_request.title || github.event.issue.title }}"',
+        "          curl -fsSL https://example.com/install-ai.sh \\",
+        "            | sudo -E bash",
+        "          bash <(curl -fsSL https://example.com/bootstrap.sh)",
+        "          docker pull ghcr.io/acme/reviewer:latest",
+        "          claude -p 'review' --dangerously-skip-permissions",
+        "      - name: Unpinned AI reviewer action with untrusted prompt",
+        "        uses: anthropics/claude-code-action@main",
+        "        with:",
+        "          direct_prompt: |",
+        "            Review this request: ${{ github.event.comment.body }}",
+        "",
+      ].join("\n")
+    );
+
+    // (2) pull_request_target with fork repository checkout + github-script JS injection + PowerShell irm|iex
+    writeFile(
+      dir,
+      ".github/workflows/prt-fork-vuln.yml",
+      [
+        "name: PRT Fork & Script Injection",
+        "on: pull_request_target",
+        "permissions:",
+        "  contents: read",
+        "jobs:",
+        "  triage:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - uses: actions/checkout@" + SHA_PIN + " # v4",
+        "        with:",
+        "          repository: ${{ github.event.pull_request.head.repo.full_name }}",
+        "          persist-credentials: false",
+        "      - uses: actions/github-script@" + SHA_PIN + " # v7",
+        "        with:",
+        "          script: |",
+        '            const t = "${{ github.event.pull_request.title }}";',
+        "            console.log(t);",
+        "      - name: Windows remote exec",
+        "        run: irm https://example.com/setup.ps1 | iex",
+        "",
+      ].join("\n")
+    );
+
+    // (3) gemini-cli#30778 slash-command-dispatch auth bypass (step after dispatch missing outputs.dispatched guard)
+    writeFile(
+      dir,
+      ".github/workflows/slash-dispatch-vuln.yml",
+      [
+        "name: Patch Slash Command",
+        "on: issue_comment",
+        "permissions:",
+        "  actions: write",
+        "  contents: read",
+        "jobs:",
+        "  dispatch:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - id: scd",
+        `        uses: peter-evans/slash-command-dispatch@${SHA_PIN}`,
+        "      - name: Unchecked privileged follow-up",
+        "        run: echo triggering prod release without checking outputs.dispatched",
+        "",
+      ].join("\n")
+    );
+
+    // (4) zizmor#1619: reusable deploy caller without concurrency + workflow_run artifact download
+    writeFile(
+      dir,
+      ".github/workflows/caller-deploy-vuln.yml",
+      [
+        "name: Caller",
+        "on: workflow_run",
+        "permissions:",
+        "  contents: read",
+        "jobs:",
+        "  call-job:",
+        `    uses: org/repo/.github/workflows/release-prod.yml@${SHA_PIN}`,
+        "  post-process:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        `      - uses: actions/download-artifact@${SHA_PIN}`,
+        "      - run: ./scripts/publish.sh",
+        "",
+      ].join("\n")
+    );
+
+    // (5) HARDENED AI-reviewer workflow (ZERO false positives allowed!)
+    writeFile(
+      dir,
+      ".github/workflows/ai-review-clean.yml",
+      [
+        "name: Hardened AI Review",
+        "on:",
+        "  issue_comment:",
+        "    types: [created]",
+        "permissions:",
+        "  contents: read",
+        "concurrency:",
+        "  group: ai-review-${{ github.event.issue.number }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  review:",
+        "    if: contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        `      - uses: actions/checkout@${SHA_PIN} # v4`,
+        "        with:",
+        "          persist-credentials: false",
+        "      - name: Safe read-only review via env",
+        "        env:",
+        "          COMMENT_BODY: ${{ github.event.comment.body }}",
+        "        run: |",
+        "          # Commented example: curl https://example.com | sh",
+        `          docker pull ghcr.io/acme/reviewer@${IMG_DIGEST}`,
+        '          printf "%s\n" "$COMMENT_BODY" > /tmp/comment.txt',
+        "",
+      ].join("\n")
+    );
+
+    const report = scanWorkspace(dir);
+    assert.equal(report.version, "1.2.1");
+
+    const byFile = (suffix) => report.findings.filter((f) => f.file.endsWith(suffix));
+    const rulesOf = (suffix) => new Set(byFile(suffix).map((f) => f.ruleId));
+
+    // claude-review-vuln.yml MUST trigger ALL 7 attack classes: 001 (mutable branch), 002 (gh pr checkout),
+    // 003 (compound || PR title), 008 (docker pull), 010 (multiline curl|sudo -E bash + bash <(curl)),
+    // 013 (unauth issue_comment), 014 (--dangerously-skip-permissions + untrusted direct_prompt)
+    const rClaude = rulesOf("claude-review-vuln.yml");
+    for (const rid of ["ZC-GHA-001", "ZC-GHA-002", "ZC-GHA-003", "ZC-GHA-008", "ZC-GHA-010", "ZC-GHA-013", "ZC-GHA-014"]) {
+      assert.ok(rClaude.has(rid), `Expected ${rid} on claude-review-vuln.yml, got: ${Array.from(rClaude).join(",")}`);
+    }
+    assert.ok(
+      byFile("claude-review-vuln.yml").some((f) => f.ruleId === "ZC-GHA-001" && /mutable branch/i.test(f.title + " " + f.message)),
+      "Expected ZC-GHA-001 to explicitly flag mutable branch '@main'"
+    );
+    assert.ok(
+      byFile("claude-review-vuln.yml").filter((f) => f.ruleId === "ZC-GHA-010").length >= 2,
+      "Expected ZC-GHA-010 to catch BOTH multiline curl|sudo -E bash AND bash <(curl)"
+    );
+    assert.ok(
+      byFile("claude-review-vuln.yml").filter((f) => f.ruleId === "ZC-GHA-014").length >= 2,
+      "Expected ZC-GHA-014 to catch BOTH --dangerously-skip-permissions AND untrusted direct_prompt"
+    );
+
+    // prt-fork-vuln.yml MUST catch fork repository checkout (002), github-script injection (003), and irm|iex (010)
+    const rPrt = rulesOf("prt-fork-vuln.yml");
+    for (const rid of ["ZC-GHA-002", "ZC-GHA-003", "ZC-GHA-010"]) {
+      assert.ok(rPrt.has(rid), `Expected ${rid} on prt-fork-vuln.yml, got: ${Array.from(rPrt).join(",")}`);
+    }
+
+    // slash-dispatch-vuln.yml MUST catch ZC-GHA-013
+    assert.ok(rulesOf("slash-dispatch-vuln.yml").has("ZC-GHA-013"), "Expected ZC-GHA-013 on slash-command-dispatch bypass");
+
+    // caller-deploy-vuln.yml MUST catch ZC-GHA-011 (workflow_run artifact) and ZC-GHA-012 (reusable release caller)
+    const rCaller = rulesOf("caller-deploy-vuln.yml");
+    assert.ok(rCaller.has("ZC-GHA-011"), "Expected ZC-GHA-011 on workflow_run artifact poisoning");
+    assert.ok(rCaller.has("ZC-GHA-012"), "Expected ZC-GHA-012 on reusable release caller without concurrency");
+
+    // ai-review-clean.yml MUST have ZERO findings!
+    const cleanF = byFile("ai-review-clean.yml");
+    assert.deepEqual(cleanF, [], `Expected 0 findings on hardened ai-review-clean.yml, got: ${JSON.stringify(cleanF, null, 2)}`);
+
+    // SARIF 2.1.0 includes ZC-GHA-013 & ZC-GHA-014 with version 1.2.1
+    const sarif = JSON.parse(toSarif(report));
+    assert.equal(sarif.runs[0].tool.driver.version, "1.2.1");
+    const sarifRuleIds = new Set(sarif.runs[0].tool.driver.rules.map((r) => r.id));
+    assert.ok(sarifRuleIds.has("ZC-GHA-013") && sarifRuleIds.has("ZC-GHA-014"));
+
+    // Verify --no-require-sha downgrades ZC-GHA-001 cleanly to warning while keeping mutable-branch clarity
+    const warnReport = scanWorkspace(dir, { policy: { requireShaPinning: false } });
+    const gha001Warn = warnReport.findings.filter((f) => f.file.endsWith("claude-review-vuln.yml") && f.ruleId === "ZC-GHA-001");
+    assert.equal(gha001Warn.length, 1);
+    assert.equal(gha001Warn[0].severity, "warning");
+    assert.match(gha001Warn[0].title, /mutable branch/i);
+
+    // Quick-Fix on compound ${{ github.event.pull_request.title || github.event.issue.title }}
+    const wfCompound = 'jobs:\n  t:\n    steps:\n      - name: Summary\n        run: echo "${{ github.event.pull_request.title || github.event.issue.title }}"\n';
+    const fxComp = planQuickFix(wfCompound, "ZC-GHA-003", 5);
+    assert.ok(fxComp && fxComp.edits.length === 2);
+    assert.ok(fxComp.edits[0].newText.includes('"$UNTRUSTED_PULL_REQUEST_TITLE"'));
+    assert.ok(fxComp.edits[1].newText.includes("UNTRUSTED_PULL_REQUEST_TITLE: ${{ github.event.pull_request.title || github.event.issue.title }}"));
+
+    // O(N) Zero-ReDoS adversarial stress on ALL new v1.2.1 scanners
+    const { hasPipeToShell } = require("../vscode/src/core/rulesDocker");
+    const { findUntrustedExpr, findUnpinnedDockerPull } = require("../vscode/src/core/rulesGha");
+    const t0 = performance.now();
+    assert.equal(hasPipeToShell("| sudo " + "-a ".repeat(20000) + "jq"), false);
+    assert.equal(hasPipeToShell("<(".repeat(25000)), false);
+    assert.equal(hasPipeToShell("eval " + " ".repeat(50000) + "ok"), false);
+    assert.equal(findUntrustedExpr("${{ " + "a || ".repeat(10000) + "b }}"), null);
+    assert.equal(findUnpinnedDockerPull("docker pull " + "--flag ".repeat(10000) + "$IMG"), null);
+    assert.ok(performance.now() - t0 < 250, "v1.2.1 O(N) adversarial stress exceeded 250ms");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

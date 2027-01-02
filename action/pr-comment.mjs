@@ -125,7 +125,7 @@ export async function upsertStickyPrComment({
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
-    "User-Agent": "zeroci-action/1.1.0",
+    "User-Agent": "zeroci-action/1.2.1",
     "Content-Type": "application/json",
     "X-GitHub-Api-Version": "2022-11-28",
   };

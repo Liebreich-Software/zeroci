@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version / Commit / Runtime
       description: Release tag or commit SHA plus Node/Python/OS version.
-      placeholder: "e.g., v1.2.0, Node 22 / Python 3.12, Ubuntu 24.04"
+      placeholder: "e.g., v1.2.1, Node 22 / Python 3.12, Ubuntu 24.04"
     validations:
       required: true
   - type: textarea
