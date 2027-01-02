@@ -2,6 +2,7 @@
 
 [![ZeroCI CI](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml/badge.svg)](https://github.com/Liebreich-Software/zeroci/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-16a34a.svg)](https://github.com/Liebreich-Software/zeroci/releases/tag/v1.2.0)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-ZeroCI-238636.svg)](https://github.com/marketplace/actions/zeroci-offline-security-audit)
 
 **100% offline scanning. Zero external binaries (no Rust/Go/Haskell installs). Zero telemetry. Zero egress during audits.**
@@ -16,7 +17,7 @@ Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compos
 
 > **Enterprise Procurement & Security Review:** Download the [1-Page Zero-Egress Security, GDPR AVV & Offline-Verification Dossier (PDF, 97 KB)](https://liebreichsoftware.com/assets/docs/liebreich-zero-egress-security-avv-2027.pdf) · [Watch MP4 (169 KB)](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.mp4).
 
-## GitHub Action (`@v1` — [Marketplace Listing](https://github.com/marketplace/actions/zeroci-offline-security-audit))
+## GitHub Action (`@v1` -> `v1.2.0` `O(N)` Linear Engine — [Marketplace Listing](https://github.com/marketplace/actions/zeroci-offline-security-audit))
 
 ```yaml
 name: ZeroCI Security Audit
@@ -49,11 +50,15 @@ jobs:
 
 ## CLI (`zeroci-audit`, zero deps, Node >= 18)
 
-Install via Homebrew:
+Install via Homebrew or run zero-install via Python (`uvx`):
 
 ```bash
+# Homebrew (macOS / Linux)
 brew install liebreich-software/tap/zeroci
 zeroci-audit --repo . --format sarif --out zeroci-report.sarif.json --fail-on error
+
+# Python zero-install (PyPI liebreich 1.3.0, 0 mandatory dependencies)
+uvx liebreich zeroci . --format sarif
 ```
 
 Or run directly from source:
