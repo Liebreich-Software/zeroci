@@ -15,7 +15,7 @@ Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compos
 
 ![ZeroCI 15s Offline CLI Walkthrough — 0/100 FAIL to SARIF 2.1.0 to 100/100 PASS](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.webp)
 
-> **Enterprise Procurement & Security Review:** Download the [1-Page Zero-Egress Security, GDPR AVV & Offline-Verification Dossier (PDF, 97 KB)](https://liebreichsoftware.com/assets/docs/liebreich-zero-egress-security-avv-2027.pdf) · [Watch MP4 (169 KB)](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.mp4).
+> **Enterprise Procurement & Security Review:** [1-Page Zero-Egress Security & GDPR AVV (PDF, 97 KB)](https://liebreichsoftware.com/assets/docs/liebreich-zero-egress-security-avv-2027.pdf) · [2-Page CAIQ-Lite v4.0.3 (PDF, 125 KB)](https://liebreichsoftware.com/assets/docs/liebreich-enterprise-caiq-lite-2027.pdf) · [CycloneDX 1.5 SBOM Index (JSON)](https://liebreichsoftware.com/assets/docs/liebreich-sbom-index-2027.json) · [Watch 15s Demo MP4 (174 KB)](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.mp4) · [SECURITY.md](SECURITY.md).
 
 ## GitHub Action (`@v1` -> `v1.2.0` `O(N)` Linear Engine — [Marketplace Listing](https://github.com/marketplace/actions/zeroci-offline-security-audit))
 
