@@ -10,6 +10,12 @@ Audit `.github/workflows/*.yml`, `action.yml`, `Dockerfile*`, and `docker-compos
 
 ![ZeroCI DAG Overview](assets/screenshot-1-dag-overview.png)
 
+## 15-Second Offline CLI & Remediation Walkthrough
+
+![ZeroCI 15s Offline CLI Walkthrough — 0/100 FAIL to SARIF 2.1.0 to 100/100 PASS](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.webp)
+
+> **Enterprise Procurement & Security Review:** Download the [1-Page Zero-Egress Security, GDPR AVV & Offline-Verification Dossier (PDF, 97 KB)](https://liebreichsoftware.com/assets/docs/liebreich-zero-egress-security-avv-2027.pdf) · [Watch MP4 (169 KB)](https://liebreichsoftware.com/assets/demos/demo_02_zeroci_offline_scanner.mp4).
+
 ## GitHub Action (`@v1` — [Marketplace Listing](https://github.com/marketplace/actions/zeroci-offline-security-audit))
 
 ```yaml
@@ -74,4 +80,4 @@ ZeroCI is a fast, zero-dependency static security auditor using a deterministic 
 - **Free Forever (Apache-2.0):** All 26 rules, inline IDE diagnostics, 3 quick-fixes, DAG Studio, IDE SARIF 2.1.0 export, CLI, and GitHub Action `@v1`.
 - **Optional Paid IDE Governance Packs (EUR, § 19 UStG, 1-year offline Ed25519 JWT):** Dev Pro (`€19`: IDE MD/HTML reports) · Team (`€49`, ≤15 seats: IDE JSON SHA-256 manifest & owner allow-lists) · Org Unlimited (`€149`: IDE managed policy enforcement & severity overrides).
 
-Product page & offline Ed25519 tiers: [liebreichsoftware.com/apps/zeroci/](https://liebreichsoftware.com/apps/zeroci/#pricing) · [GitHub Marketplace](https://github.com/marketplace/actions/zeroci-offline-security-audit).
+Product page & offline Ed25519 tiers: [liebreichsoftware.com/apps/zeroci/](https://liebreichsoftware.com/apps/zeroci/#pricing) · [GitHub Marketplace](https://github.com/marketplace/actions/zeroci-offline-security-audit) · [1-Page Security & GDPR AVV Dossier (PDF)](https://liebreichsoftware.com/assets/docs/liebreich-zero-egress-security-avv-2027.pdf).
