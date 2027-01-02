@@ -43,6 +43,15 @@ jobs:
 
 ## CLI (`zeroci-audit`, zero deps, Node >= 18)
 
+Install via Homebrew:
+
+```bash
+brew install liebreich-software/tap/zeroci
+zeroci-audit --repo . --format sarif --out zeroci-report.sarif.json --fail-on error
+```
+
+Or run directly from source:
+
 ```bash
 node cli/zeroci-audit.js --repo . --format sarif --out zeroci-report.sarif.json --fail-on error
 ```
