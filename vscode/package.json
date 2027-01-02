@@ -2,7 +2,7 @@
   "name": "liebreich-zeroci",
   "displayName": "ZeroCI — Offline GitHub Actions, Dockerfile & Compose Security",
   "description": "100% offline, zero-egress, zero-binary CI/CD supply-chain auditor: 26 rules for GitHub Actions, Dockerfiles & Compose, 3 one-click quick-fixes, DAG Studio & SARIF 2.1.0.",
-  "version": "1.0.3",
+  "version": "1.2.0",
   "publisher": "liebreich-software",
   "license": "SEE LICENSE IN LICENSE.txt",
   "icon": "marketplace/icon-256x256.png",

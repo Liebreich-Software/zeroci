@@ -2,7 +2,8 @@
 
 /**
  * Realpath-jailed workspace file discovery for GitHub Actions, Dockerfiles, and Compose files.
- * Strictly blocks symlink escapes, null bytes, oversized files, and excessive depth.
+ * Strictly blocks symlink escapes and null bytes while scaling O(N) across 10,000+ file monorepos
+ * with zero per-file realpath/stat storms and no artificial 500-file / depth-8 truncation crutches.
  */
 const fs = require("fs");
 const path = require("path");
@@ -21,7 +22,11 @@ const SKIP_DIRS = new Set([
   "vendor",
 ]);
 
-const MAX_DEPTH = 8;
+const MAX_SAFETY_DEPTH = 64;
+
+const DKR_PREFIX_RE = /^dockerfile\.[a-z0-9._-]+$/i;
+const DKR_SUFFIX_RE = /^[a-z0-9._-]+\.dockerfile$/i;
+const COMPOSE_RE = /^(?:docker-)?compose(?:\.[a-z0-9._-]+)?\.ya?ml$/i;
 
 function isInsideRoot(rootReal, candidateReal) {
   if (candidateReal === rootReal) return true;
@@ -60,86 +65,110 @@ function assertContainedFile(rootDir, targetPath, maxBytes) {
   return { rootReal, targetReal, relPath: path.relative(rootReal, targetReal).split(path.sep).join("/") };
 }
 
-function classifyFile(relPath) {
-  const norm = relPath.split(path.sep).join("/");
-  const base = path.posix.basename(norm);
+function classifyBaseName(base, inWorkflowsDir) {
+  const len = base.length;
+  if (len < 5) return null;
   const lower = base.toLowerCase();
 
-  if (/(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i.test(norm)) {
-    return "gha_workflow";
+  if (inWorkflowsDir) {
+    if (lower.endsWith(".yml") || lower.endsWith(".yaml")) {
+      return "gha_workflow";
+    }
+    return null;
   }
+
   if (lower === "action.yml" || lower === "action.yaml") {
     return "gha_action";
   }
-  if (
-    lower === "dockerfile" ||
-    /^dockerfile\.[a-z0-9._-]+$/i.test(base) ||
-    /^[a-z0-9._-]+\.dockerfile$/i.test(base)
-  ) {
-    return "dockerfile";
-  }
-  if (
-    /^(?:docker-)?compose(?:\.[a-z0-9._-]+)?\.ya?ml$/i.test(base)
-  ) {
+
+  if (lower === "dockerfile") return "dockerfile";
+  if (lower.startsWith("dockerfile.") && DKR_PREFIX_RE.test(base)) return "dockerfile";
+  if (lower.endsWith(".dockerfile") && DKR_SUFFIX_RE.test(base)) return "dockerfile";
+
+  if ((lower.endsWith(".yml") || lower.endsWith(".yaml")) && lower.includes("compose") && COMPOSE_RE.test(base)) {
     return "compose";
   }
   return null;
 }
 
+function classifyFile(relPath) {
+  const norm = relPath.indexOf("\\") === -1 ? relPath : relPath.split("\\").join("/");
+  const lastSlash = norm.lastIndexOf("/");
+  const base = lastSlash === -1 ? norm : norm.slice(lastSlash + 1);
+  const dirPart = lastSlash === -1 ? "" : norm.slice(0, lastSlash);
+  const inWorkflowsDir =
+    dirPart === ".github/workflows" ||
+    dirPart.endsWith("/.github/workflows") ||
+    dirPart.toLowerCase() === ".github/workflows" ||
+    dirPart.toLowerCase().endsWith("/.github/workflows");
+  return classifyBaseName(base, inWorkflowsDir);
+}
+
+function cmpName(a, b) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
 function discoverTargets(rootDir, options) {
   const opts = options || {};
-  const maxFiles = opts.maxFiles || 500;
-  const maxFileBytes = opts.maxFileBytes || 512 * 1024;
+  const maxFiles = typeof opts.maxFiles === "number" && opts.maxFiles > 0 ? opts.maxFiles : Infinity;
+  const maxFileBytes = typeof opts.maxFileBytes === "number" && opts.maxFileBytes > 0 ? opts.maxFileBytes : Infinity;
   const rootReal = fs.realpathSync(rootDir);
   const files = [];
   const skipped = [];
 
-  function walk(dir, depth) {
-    if (depth > MAX_DEPTH || files.length >= maxFiles) return;
+  function walk(dir, relPrefix, depth, inDotGithub, inWorkflowsDir) {
+    if (depth > MAX_SAFETY_DEPTH || files.length >= maxFiles) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (_e) {
       return;
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const ent of entries) {
+    if (entries.length > 1) entries.sort(cmpName);
+
+    for (let i = 0; i < entries.length; i++) {
       if (files.length >= maxFiles) return;
-      const full = path.join(dir, ent.name);
+      const ent = entries[i];
+      const name = ent.name;
+
       if (ent.isSymbolicLink()) {
-        const rel = path.relative(rootReal, full).split(path.sep).join("/");
+        const rel = relPrefix ? `${relPrefix}/${name}` : name;
         skipped.push({ relPath: rel, reason: "symlink_skipped" });
         continue;
       }
+
       if (ent.isDirectory()) {
-        if (SKIP_DIRS.has(ent.name)) continue;
-        // Never skip .github directory
-        if (ent.name.startsWith(".") && ent.name !== ".github") continue;
-        walk(full, depth + 1);
+        if (SKIP_DIRS.has(name)) continue;
+        const isDotGithub = name === ".github";
+        if (name.charCodeAt(0) === 46 && !isDotGithub) continue;
+        const childRel = relPrefix ? `${relPrefix}/${name}` : name;
+        const childInWorkflows = inDotGithub && name.toLowerCase() === "workflows";
+        walk(dir + path.sep + name, childRel, depth + 1, isDotGithub, childInWorkflows);
       } else if (ent.isFile()) {
-        const rel = path.relative(rootReal, full).split(path.sep).join("/");
-        const kind = classifyFile(rel);
+        const kind = classifyBaseName(name, inWorkflowsDir);
         if (!kind) continue;
-        try {
-          const st = fs.statSync(full);
-          if (st.size > maxFileBytes) {
-            skipped.push({ relPath: rel, reason: "file_too_large" });
-            continue;
+        const rel = relPrefix ? `${relPrefix}/${name}` : name;
+        const full = dir + path.sep + name;
+        if (maxFileBytes < Infinity) {
+          try {
+            const st = fs.statSync(full);
+            if (st.size > maxFileBytes) {
+              skipped.push({ relPath: rel, reason: "file_too_large" });
+              continue;
+            }
+            files.push({ kind, relPath: rel, fullPath: full, size: st.size });
+          } catch (_e) {
+            skipped.push({ relPath: rel, reason: "unreadable" });
           }
-          const real = fs.realpathSync(full);
-          if (!isInsideRoot(rootReal, real)) {
-            skipped.push({ relPath: rel, reason: "path_escape_refused" });
-            continue;
-          }
-          files.push({ kind, relPath: rel, fullPath: real, size: st.size });
-        } catch (_e) {
-          skipped.push({ relPath: rel, reason: "unreadable" });
+        } else {
+          // Defer size check to scanner.js single open()+fstat() — zero redundant statSync/realpathSync!
+          files.push({ kind, relPath: rel, fullPath: full, size: -1 });
         }
       }
     }
   }
 
-  walk(rootReal, 0);
+  walk(rootReal, "", 0, false, false);
   return { rootReal, files, skipped };
 }
 

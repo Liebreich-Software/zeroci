@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * GitHub Actions static security rules (`ZC-GHA-001` .. `ZC-GHA-012`) + workflow DAG builder.
+ * O(N) zero-ReDoS GitHub Actions static security rules (`ZC-GHA-001` .. `ZC-GHA-012`) + workflow DAG builder.
  * Pure JS, zero deps, zero network egress.
  * Note: Heuristic static security audit — not a full actionlint expression type-checker.
  */
@@ -16,24 +16,94 @@ const {
   findBlockEnd,
 } = require("./yamlLite");
 const { maskSecretValue } = require("./secretMask");
+const { hasPipeToShell } = require("./rulesDocker");
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const DIGEST64_RE = /@sha256:[0-9a-f]{64}$/i;
 
-const UNTRUSTED_EXPR_RE =
-  /\$\{\{\s*(github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|head_commit\.message|commits\[[^\]]+\]\.message|pages\[[^\]]+\]\.page_name)|github\.head_ref)\s*\}\}/gi;
+// Anchored inner-expression validator (applied ONLY to bounded `${{ ... }}` slices -> strictly O(N)!)
+const UNTRUSTED_INNER_RE =
+  /^(?:github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|head_commit\.message|commits\[[^\]]+\]\.message|pages\[[^\]]+\]\.page_name)|github\.head_ref)$/i;
 
-const HEAD_REF_RE =
-  /(?:github\.event\.pull_request\.head\.(?:sha|ref)|github\.head_ref|refs\/pull\/\$\{\{[^}]+\}\}\/(?:head|merge))/i;
-
-const PIPE_SHELL_RE = /\b(?:curl|wget)\b[^\n|]{1,240}\|\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|ash|dash)\b/i;
-
-const SECRET_ECHO_RE = /\b(?:echo|printf|cat|print|console\.log)\b[^\n]{0,160}\$\{\{\s*secrets\.[A-Za-z0-9_.-]+\s*\}\}/i;
-
+const SECRET_ECHO_CMD_RE = /\b(?:echo|printf|cat|print|console\.log)\b/i;
+const SECRET_INNER_RE = /^secrets\.[A-Za-z0-9_.-]+$/i;
 const DEPRECATED_CMD_RE = /::(?:set-output|save-state|add-path|set-env)\s/i;
 
 const EOL_ACTION_RE =
   /^(?:actions\/checkout@v[12](?:\.|$)|actions\/upload-artifact@v[123](?:\.|$)|actions\/download-artifact@v[123](?:\.|$))/i;
+
+/**
+ * Strictly O(N) scanner for untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` expressions.
+ * Returns `{ full, expr }` or `null`. Eliminates O(N^2) backtracking on unclosed `${{ github.event.commits[`.
+ */
+function findUntrustedExpr(text) {
+  let pos = text.indexOf("${{");
+  while (pos !== -1) {
+    const end = text.indexOf("}}", pos + 3);
+    if (end === -1) return null; // No closing '}}' anywhere ahead -> O(N) immediate exit!
+    // Advance to innermost '${{' before '}}' in case of unclosed leading '${{'
+    const lastOpen = text.lastIndexOf("${{", end - 3);
+    const start = lastOpen > pos ? lastOpen : pos;
+    const inner = text.slice(start + 3, end).trim();
+    if (inner.length <= 256 && UNTRUSTED_INNER_RE.test(inner)) {
+      return { full: text.slice(start, end + 2), expr: inner };
+    }
+    pos = text.indexOf("${{", end + 2);
+  }
+  return null;
+}
+
+/**
+ * Strictly O(N) scanner for untrusted PR head checkout ref expressions.
+ * Eliminates O(N^2) ReDoS on repeated unclosed `refs/pull/${{`.
+ */
+function hasUntrustedHeadRef(refVal) {
+  const lower = String(refVal || "").toLowerCase();
+  if (
+    lower.includes("github.event.pull_request.head.sha") ||
+    lower.includes("github.event.pull_request.head.ref") ||
+    lower.includes("github.head_ref")
+  ) {
+    return true;
+  }
+  let pos = lower.indexOf("refs/pull/${{");
+  while (pos !== -1) {
+    const close = lower.indexOf("}}", pos + 13);
+    if (close === -1) return false; // Immediate O(N) exit!
+    const singleBrace = lower.indexOf("}", pos + 13);
+    if (singleBrace === close && close > pos + 13) {
+      const after = lower.slice(close + 2, close + 8);
+      if (after.startsWith("/head") || after.startsWith("/merge")) return true;
+    }
+    pos = lower.indexOf("refs/pull/${{", close + 2);
+  }
+  return false;
+}
+
+/**
+ * Strictly O(N) scanner for printing `${{ secrets.* }}` via echo/printf/cat/print/console.log.
+ */
+function hasSecretEcho(text) {
+  if (text.indexOf("secrets.") === -1 && text.indexOf("SECRETS.") === -1) {
+    if (!/secrets\./i.test(text)) return false;
+  }
+  let pos = text.indexOf("${{");
+  while (pos !== -1) {
+    const end = text.indexOf("}}", pos + 3);
+    if (end === -1) return false;
+    const lastOpen = text.lastIndexOf("${{", end - 3);
+    const start = lastOpen > pos ? lastOpen : pos;
+    const inner = text.slice(start + 3, end).trim();
+    if (inner.length <= 128 && SECRET_INNER_RE.test(inner)) {
+      const winStart = Math.max(0, start - 175);
+      const prevNl = text.lastIndexOf("\n", start - 1);
+      const lhs = text.slice(Math.max(winStart, prevNl + 1), start);
+      if (SECRET_ECHO_CMD_RE.test(lhs)) return true;
+    }
+    pos = text.indexOf("${{", end + 2);
+  }
+  return false;
+}
 
 function extractRegistry(imageRef) {
   const ref = String(imageRef || "").trim();
@@ -60,10 +130,13 @@ function parseTriggers(tokens, idx, endIdx, inlineVal) {
   if (trimmed) {
     const flow = parseFlowList(trimmed);
     if (flow) {
-      flow.forEach((x) => triggers.add(x.toLowerCase()));
+      for (let i = 0; i < flow.length; i++) triggers.add(flow[i].toLowerCase());
     } else if (trimmed.startsWith("{")) {
       const fMap = parseFlowMap(trimmed);
-      if (fMap) Object.keys(fMap).forEach((k) => triggers.add(k.toLowerCase()));
+      if (fMap) {
+        const keys = Object.keys(fMap);
+        for (let i = 0; i < keys.length; i++) triggers.add(keys[i].toLowerCase());
+      }
     } else {
       triggers.add(unquoteYaml(trimmed).toLowerCase());
     }
@@ -93,7 +166,9 @@ function parseTriggers(tokens, idx, endIdx, inlineVal) {
         inBranches = true;
         branchesIndent = t.indent;
         const flow = parseFlowList(kv.val);
-        if (flow) flow.forEach((b) => pushBranches.push(b));
+        if (flow) {
+          for (let b = 0; b < flow.length; b++) pushBranches.push(flow[b]);
+        }
       } else if (inBranches && t.indent >= branchesIndent && t.trimmed.startsWith("-")) {
         pushBranches.push(unquoteYaml(t.trimmed.slice(1)));
       }
@@ -116,10 +191,13 @@ function parsePermissionsBlock(tokens, idx, endIdx, inlineVal) {
     }
     if (trimmed.startsWith("{")) {
       const fMap = parseFlowMap(trimmed) || {};
-      for (const [k, v] of Object.entries(fMap)) {
-        const lv = String(v).toLowerCase();
-        perms.scopes[k.toLowerCase()] = lv;
-        if (k.toLowerCase() === "contents" && lv === "write") perms.contentsWrite = true;
+      const keys = Object.keys(fMap);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const lv = String(fMap[k]).toLowerCase();
+        const lk = k.toLowerCase();
+        perms.scopes[lk] = lv;
+        if (lk === "contents" && lv === "write") perms.contentsWrite = true;
       }
       return perms;
     }
@@ -133,8 +211,9 @@ function parsePermissionsBlock(tokens, idx, endIdx, inlineVal) {
     if (kv) {
       hasChild = true;
       const lv = unquoteYaml(kv.val).toLowerCase();
-      perms.scopes[kv.key.toLowerCase()] = lv;
-      if (kv.key.toLowerCase() === "contents" && lv === "write") perms.contentsWrite = true;
+      const lk = kv.key.toLowerCase();
+      perms.scopes[lk] = lv;
+      if (lk === "contents" && lv === "write") perms.contentsWrite = true;
     }
   }
   if (!hasChild) perms.scopes = {};
@@ -158,7 +237,9 @@ function parseRunsOn(tokens, idx, endIdx, inlineVal) {
       const kv = parseKeyVal(t.trimmed);
       if (kv && kv.key === "labels") {
         const flow = parseFlowList(kv.val);
-        if (flow) out.push(...flow);
+        if (flow) {
+          for (let f = 0; f < flow.length; f++) out.push(flow[f]);
+        }
       }
     }
   }
@@ -209,7 +290,6 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
         };
         const afterDash = t.trimmed.slice(1).trim();
         const firstFieldIndent = t.indent + 2;
-        // Scan until next step at same indent or endIdx
         let j = i + 1;
         while (j < endIdx) {
           const nt = tokens[j];
@@ -229,7 +309,7 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
           } else if (k === "run") {
             if (isBlockScalarHeader(kv.val)) {
               const blk = readBlockScalar(tokens, lineIdx, fieldIndent);
-              step.runLines.push(...blk.body);
+              for (let b = 0; b < blk.body.length; b++) step.runLines.push(blk.body[b]);
               return blk.nextIdx - 1;
             }
             if (kv.val.trim()) {
@@ -240,7 +320,10 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
             step.withLine = tokens[lineIdx].lineNo;
             const inlineWith = parseFlowMap(kv.val);
             if (inlineWith) {
-              for (const [wk, wv] of Object.entries(inlineWith)) {
+              const keys = Object.keys(inlineWith);
+              for (let idxW = 0; idxW < keys.length; idxW++) {
+                const wk = keys[idxW];
+                const wv = inlineWith[wk];
                 step.withMap[wk.toLowerCase()] = {
                   val: unquoteYaml(wv),
                   rawVal: wv,
@@ -265,20 +348,22 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
                 };
               }
             }
+            return boundedEnd - 1;
           }
           return lineIdx;
         };
 
         let bodyIndent = firstFieldIndent;
+        let scanStart = i + 1;
         if (afterDash) {
           const kv0 = parseKeyVal(afterDash);
           if (kv0) {
             const consumed = processKeyVal(kv0, i, t.indent + 2);
-            if (consumed > i) i = consumed;
+            if (consumed > i) scanStart = consumed + 1;
           }
         }
         let detectedBodyIndent = null;
-        for (let k = i + 1; k < j; k++) {
+        for (let k = scanStart; k < j; k++) {
           const kt = tokens[k];
           if (kt.isBlank) continue;
           if (detectedBodyIndent === null) {
@@ -303,7 +388,7 @@ function parseSteps(tokens, startIdx, endIdx, stepsKeyIndent, isComposite) {
   return steps;
 }
 
-function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory) {
+function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory, approvedOwnersSet) {
   const ref = String(usesStr || "").trim();
   if (!ref) return;
   if (ref.startsWith("./")) {
@@ -347,7 +432,8 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory) 
   }
   const namePart = ref.slice(0, atIdx);
   const tagPart = ref.slice(atIdx + 1);
-  const owner = (namePart.split("/")[0] || "").toLowerCase();
+  const slashIdx = namePart.indexOf("/");
+  const owner = (slashIdx === -1 ? namePart : namePart.slice(0, slashIdx)).toLowerCase();
   const pinned = SHA40_RE.test(tagPart);
   inventory.actions.push({ ref, owner, pinned, file: relPath, line: lineNo });
   if (!pinned) {
@@ -363,7 +449,7 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory) 
       remediation: `Pin '${namePart}@<40-char-commit-sha> # ${tagPart}' (mitigates tj-actions-class tag hijacking).`,
     });
   }
-  if (policy.approvedActionOwners && policy.approvedActionOwners.length > 0 && !policy.approvedActionOwners.includes(owner)) {
+  if (approvedOwnersSet && !approvedOwnersSet.has(owner)) {
     addFinding({
       ruleId: "ZC-GHA-001",
       severity: "warning",
@@ -392,15 +478,16 @@ function scanActionRef(usesStr, lineNo, relPath, addFinding, policy, inventory) 
 }
 
 function scanStepsSecurity(steps, ctx) {
-  const { relPath, addFinding, policy, inventory, isPrTarget, hasWriteAll, triggers } = ctx;
+  const { relPath, addFinding, policy, inventory, isPrTarget, hasWriteAll, triggers, approvedOwnersSet } = ctx;
   let hasCacheOrDownload = false;
   let cacheLine = 0;
   let hasRunAfterCache = false;
   let runAfterLine = 0;
 
-  for (const step of steps) {
+  for (let sIdx = 0; sIdx < steps.length; sIdx++) {
+    const step = steps[sIdx];
     if (step.uses) {
-      scanActionRef(step.uses, step.usesLine, relPath, addFinding, policy, inventory);
+      scanActionRef(step.uses, step.usesLine, relPath, addFinding, policy, inventory, approvedOwnersSet);
       const lowerUses = step.uses.toLowerCase();
       if (lowerUses.startsWith("actions/checkout@")) {
         const pc = step.withMap["persist-credentials"];
@@ -419,7 +506,7 @@ function scanStepsSecurity(steps, ctx) {
           });
         }
         const refVal = step.withMap.ref ? step.withMap.ref.val : "";
-        if (isPrTarget && refVal && HEAD_REF_RE.test(refVal)) {
+        if (isPrTarget && refVal && hasUntrustedHeadRef(refVal)) {
           addFinding({
             ruleId: "ZC-GHA-002",
             severity: "error",
@@ -439,43 +526,47 @@ function scanStepsSecurity(steps, ctx) {
       }
     }
 
-    for (const rl of step.runLines) {
+    for (let rIdx = 0; rIdx < step.runLines.length; rIdx++) {
+      const rl = step.runLines[rIdx];
       if (hasCacheOrDownload && !hasRunAfterCache) {
         hasRunAfterCache = true;
         runAfterLine = rl.lineNo;
       }
-      // ZC-GHA-003: CWE-78 script injection
-      UNTRUSTED_EXPR_RE.lastIndex = 0;
-      const m = UNTRUSTED_EXPR_RE.exec(rl.text);
-      if (m) {
-        addFinding({
-          ruleId: "ZC-GHA-003",
-          severity: "error",
-          category: "github-actions",
-          cwe: "CWE-78",
-          file: relPath,
-          line: rl.lineNo,
-          title: "Untrusted expression interpolated in run script",
-          message: `Expression '${m[0]}' is directly interpolated into shell execution (command injection risk).`,
-          remediation: "Bind the expression to a step 'env:' variable and reference it double-quoted as \"$VAR\" in shell.",
-        });
-      }
-      // ZC-GHA-005: echoing secret expression
-      if (SECRET_ECHO_RE.test(rl.text)) {
-        addFinding({
-          ruleId: "ZC-GHA-005",
-          severity: "error",
-          category: "github-actions",
-          cwe: "CWE-532",
-          file: relPath,
-          line: rl.lineNo,
-          title: "Secret expression printed in shell output",
-          message: `Run command prints a secret expression (${maskSecretValue("secret")}).`,
-          remediation: "Never echo/print secrets; pass secrets only via env variables to trusted commands.",
-        });
+      const txt = rl.text;
+      // Fast pre-guards keep 20 MB run lines strictly O(N) with near-zero overhead
+      if (txt.indexOf("${{") !== -1) {
+        // ZC-GHA-003: CWE-78 script injection
+        const untrusted = findUntrustedExpr(txt);
+        if (untrusted) {
+          addFinding({
+            ruleId: "ZC-GHA-003",
+            severity: "error",
+            category: "github-actions",
+            cwe: "CWE-78",
+            file: relPath,
+            line: rl.lineNo,
+            title: "Untrusted expression interpolated in run script",
+            message: `Expression '${untrusted.full}' is directly interpolated into shell execution (command injection risk).`,
+            remediation: "Bind the expression to a step 'env:' variable and reference it double-quoted as \"$VAR\" in shell.",
+          });
+        }
+        // ZC-GHA-005: echoing secret expression
+        if (hasSecretEcho(txt)) {
+          addFinding({
+            ruleId: "ZC-GHA-005",
+            severity: "error",
+            category: "github-actions",
+            cwe: "CWE-532",
+            file: relPath,
+            line: rl.lineNo,
+            title: "Secret expression printed in shell output",
+            message: `Run command prints a secret expression (${maskSecretValue("secret")}).`,
+            remediation: "Never echo/print secrets; pass secrets only via env variables to trusted commands.",
+          });
+        }
       }
       // ZC-GHA-009: deprecated workflow commands
-      if (DEPRECATED_CMD_RE.test(rl.text)) {
+      if (txt.indexOf("::") !== -1 && DEPRECATED_CMD_RE.test(txt)) {
         addFinding({
           ruleId: "ZC-GHA-009",
           severity: "warning",
@@ -489,7 +580,7 @@ function scanStepsSecurity(steps, ctx) {
         });
       }
       // ZC-GHA-010: curl/wget piped to shell
-      if (PIPE_SHELL_RE.test(rl.text)) {
+      if (hasPipeToShell(txt)) {
         addFinding({
           ruleId: "ZC-GHA-010",
           severity: "error",
@@ -521,16 +612,27 @@ function scanStepsSecurity(steps, ctx) {
   void triggers;
 }
 
-function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
-  const tokens = tokenizeLines(content);
+function scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventory) {
   const isComposite = kind === "gha_action";
+  const approvedOwnersSet =
+    policy && policy._approvedActionOwnersSet
+      ? policy._approvedActionOwnersSet
+      : policy && policy.approvedActionOwners && policy.approvedActionOwners.length > 0
+      ? new Set(policy.approvedActionOwners)
+      : null;
+  const approvedRegsSet =
+    policy && policy._approvedRegistriesSet
+      ? policy._approvedRegistriesSet
+      : policy && policy.approvedRegistries && policy.approvedRegistries.length > 0
+      ? new Set(policy.approvedRegistries)
+      : null;
+
   const topPerms = { found: false, writeAll: false, contentsWrite: false };
   let hasConcurrency = false;
   let triggers = new Set();
   let pushBranches = [];
   let jobsStart = -1;
   let jobsEnd = -1;
-  let jobsIndent = 0;
 
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -565,7 +667,6 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
     } else if (kv.key === "jobs") {
       jobsStart = i + 1;
       jobsEnd = endIdx;
-      jobsIndent = t.indent;
     } else if (isComposite && kv.key === "runs") {
       for (let r = i + 1; r < endIdx; r++) {
         const rt = tokens[r];
@@ -582,11 +683,14 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
             isPrTarget: false,
             hasWriteAll: false,
             triggers,
+            approvedOwnersSet,
           });
           break;
         }
       }
     }
+    // O(N) jump past entire parsed top-level block!
+    if (endIdx > i + 1) i = endIdx - 1;
   }
 
   const dagJobs = [];
@@ -670,7 +774,7 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
           }
         } else if (jkv.key === "uses") {
           jobInfo.usesReusable = unquoteYaml(jkv.val);
-          scanActionRef(jobInfo.usesReusable, jt.lineNo, relPath, pushFinding, policy, inventory);
+          scanActionRef(jobInfo.usesReusable, jt.lineNo, relPath, pushFinding, policy, inventory, approvedOwnersSet);
         } else if (jkv.key === "secrets" && unquoteYaml(jkv.val).toLowerCase() === "inherit") {
           pushFinding({
             ruleId: "ZC-GHA-005",
@@ -695,7 +799,8 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
               candidates.push({ image: unquoteYaml(ckv.val), lineNo: ct.lineNo });
             }
           }
-          for (const cand of candidates) {
+          for (let ci = 0; ci < candidates.length; ci++) {
+            const cand = candidates[ci];
             const pinned = isPinnedContainerImage(cand.image);
             const reg = extractRegistry(cand.image);
             inventory.images.push({ image: cand.image, registry: reg, pinned, file: relPath, line: cand.lineNo, source: "gha" });
@@ -712,7 +817,7 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
                 remediation: "Pin the container image with '@sha256:<64-hex-digest>'.",
               });
             }
-            if (policy.approvedRegistries && policy.approvedRegistries.length > 0 && !policy.approvedRegistries.includes(reg)) {
+            if (approvedRegsSet && !approvedRegsSet.has(reg)) {
               pushFinding({
                 ruleId: "ZC-GHA-008",
                 severity: "warning",
@@ -730,6 +835,8 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
           jobInfo.steps = parseSteps(tokens, j + 1, fEnd, fieldIndent, false);
           jobInfo.stepCount = jobInfo.steps.length;
         }
+        // O(N) jump past field block!
+        if (fEnd > j + 1) j = fEnd - 1;
       }
 
       if (!topPerms.found && !jobInfo.hasPermissions) {
@@ -755,6 +862,7 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
         isPrTarget,
         hasWriteAll: effectiveWriteAll,
         triggers,
+        approvedOwnersSet,
       });
 
       dagJobs.push({
@@ -769,6 +877,9 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
         writeAll: effectiveWriteAll,
         usesReusable: jobInfo.usesReusable,
       });
+
+      // O(N) jump past entire job block!
+      if (jEnd > i + 1) i = jEnd - 1;
     }
 
     const deployLike = dagJobs.some((j) => /(?:deploy|release|publish)/i.test(j.id + " " + j.name));
@@ -790,12 +901,19 @@ function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
       });
     }
   }
-  void jobsIndent;
   return { dagJobs, triggers: Array.from(triggers) };
+}
+
+function scanWorkflow(content, relPath, kind, policy, pushFinding, inventory) {
+  const tokens = tokenizeLines(content);
+  return scanWorkflowTokens(tokens, relPath, kind, policy, pushFinding, inventory);
 }
 
 module.exports = {
   scanWorkflow,
+  scanWorkflowTokens,
+  findUntrustedExpr,
+  hasUntrustedHeadRef,
   SHA40_RE,
   DIGEST64_RE,
 };

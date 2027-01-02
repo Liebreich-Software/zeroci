@@ -3,6 +3,7 @@
 /**
  * Enterprise managed policy parser for ZeroCI (`zeroci_managed_policy.json`).
  * Zero network egress; loaded managed policies strictly override user defaults.
+ * Default maxFiles=0 and maxFileBytes=0 enable unbounded O(N) monorepo & streaming scans.
  */
 const fs = require("fs");
 const { parseJsonSafe, isPlainObject } = require("./safeJson");
@@ -15,17 +16,21 @@ const DEFAULT_POLICY = Object.freeze({
   approvedRegistries: [],
   severityOverrides: {},
   disabledRules: [],
-  maxFiles: 500,
-  maxFileBytes: 512 * 1024,
+  maxFiles: 0,
+  maxFileBytes: 0,
 });
 
 function sanitizeTokenList(arr, re) {
   if (!Array.isArray(arr)) return [];
   const out = [];
+  const seen = new Set();
   for (const item of arr) {
     if (typeof item !== "string") continue;
     const v = item.trim().toLowerCase();
-    if (re.test(v) && !out.includes(v)) out.push(v);
+    if (re.test(v) && !seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
     if (out.length >= 100) break;
   }
   return out;
@@ -35,6 +40,13 @@ function clampInt(n, min, max, fallback) {
   const num = Number(n);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
+function clampOptionalCap(n, minPositive, maxPositive, fallback) {
+  if (n === undefined || n === null || n === 0) return fallback;
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(minPositive, Math.min(maxPositive, Math.floor(num)));
 }
 
 function normalizePolicy(rawObj) {
@@ -63,8 +75,8 @@ function normalizePolicy(rawObj) {
     disabledRules: Array.isArray(rawObj.disabledRules)
       ? rawObj.disabledRules.filter((r) => typeof r === "string" && /^ZC-(?:GHA|DKR|CMP)-\d{3}$/.test(r))
       : [],
-    maxFiles: clampInt(rawObj.maxFiles, 10, 2000, DEFAULT_POLICY.maxFiles),
-    maxFileBytes: clampInt(rawObj.maxFileBytes, 1024, 2 * 1024 * 1024, DEFAULT_POLICY.maxFileBytes),
+    maxFiles: clampOptionalCap(rawObj.maxFiles, 10, 1000000, DEFAULT_POLICY.maxFiles),
+    maxFileBytes: clampOptionalCap(rawObj.maxFileBytes, 1024, 512 * 1024 * 1024, DEFAULT_POLICY.maxFileBytes),
   };
 }
 

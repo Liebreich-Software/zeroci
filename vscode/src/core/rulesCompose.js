@@ -1,12 +1,13 @@
 "use strict";
 
 /**
- * Docker Compose static security rules (`ZC-CMP-001` .. `ZC-CMP-006`).
+ * O(N) zero-ReDoS Docker Compose static security rules (`ZC-CMP-001` .. `ZC-CMP-006`).
  * Treats localhost/127.0.0.1/[::1] bindings and ${VAR}/bare env pass-through as SAFE.
  * Masks 100% of literal secret values across all outputs.
  */
 const { unquoteYaml, parseKeyVal, parseFlowList, parseFlowMap, tokenizeLines, findBlockEnd } = require("./yamlLite");
 const { maskSecretValue, isSafePlaceholder, isSecretKeyName, containsKnownSecretValue } = require("./secretMask");
+const { hasImageTag } = require("./rulesDocker");
 
 const SENSITIVE_PORTS = new Set([2375, 2376, 3306, 5432, 5672, 6379, 9200, 27017]);
 const DIGEST64_RE = /@sha256:[0-9a-f]{64}$/i;
@@ -27,14 +28,12 @@ function isLoopbackHost(host) {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
 
+function hasDockerSocketRef(s) {
+  const lower = String(s || "").toLowerCase();
+  return lower.includes("docker.sock") || lower.includes("docker_engine");
+}
+
 function checkShortPortBinding(spec) {
-  // Forms:
-  //   "127.0.0.1:5432:5432" -> host=127.0.0.1, container=5432 (SAFE)
-  //   "[::1]:5432:5432" -> host=[::1] (SAFE)
-  //   "localhost:5432:5432" -> SAFE
-  //   "0.0.0.0:5432:5432" -> UNSAFE
-  //   "5432:5432" -> UNSAFE (binds 0.0.0.0)
-  //   "5432" -> UNSAFE (publishes ephemeral host port on 0.0.0.0)
   const clean = unquoteYaml(spec).replace(/\/(?:tcp|udp)$/i, "").trim();
   if (!clean) return null;
   if (clean.startsWith("[")) {
@@ -66,8 +65,7 @@ function checkShortPortBinding(spec) {
   return null;
 }
 
-function scanCompose(content, relPath, policy, pushFinding, inventory) {
-  const tokens = tokenizeLines(content);
+function scanComposeTokens(tokens, relPath, policy, pushFinding, inventory) {
   let servicesStart = -1;
   let servicesEnd = -1;
 
@@ -119,8 +117,8 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         });
       } else if (pkv.key === "volumes") {
         const inlineVols = parseFlowList(pkv.val) || [];
-        for (const vSpec of inlineVols) {
-          if (/docker\.sock|docker_engine/i.test(vSpec)) {
+        for (let vi = 0; vi < inlineVols.length; vi++) {
+          if (hasDockerSocketRef(inlineVols[vi])) {
             pushFinding({
               ruleId: "ZC-CMP-002",
               severity: "error",
@@ -137,7 +135,7 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         for (let v = j + 1; v < pEnd; v++) {
           const vt = tokens[v];
           if (vt.isBlank) continue;
-          if (/docker\.sock|docker_engine/i.test(vt.trimmed)) {
+          if (hasDockerSocketRef(vt.trimmed)) {
             pushFinding({
               ruleId: "ZC-CMP-002",
               severity: "error",
@@ -165,8 +163,8 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         });
       } else if (pkv.key === "ports") {
         const inlinePorts = parseFlowList(pkv.val) || [];
-        for (const pSpec of inlinePorts) {
-          const bad = checkShortPortBinding(pSpec);
+        for (let pi = 0; pi < inlinePorts.length; pi++) {
+          const bad = checkShortPortBinding(inlinePorts[pi]);
           if (bad) {
             pushFinding({
               ruleId: "ZC-CMP-004",
@@ -252,7 +250,8 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         };
         const inlineList = parseFlowList(pkv.val);
         if (inlineList) {
-          for (const item of inlineList) {
+          for (let ei = 0; ei < inlineList.length; ei++) {
+            const item = inlineList[ei];
             const eqIdx = item.indexOf("=");
             if (eqIdx === -1) continue;
             checkEnvEntry(item.slice(0, eqIdx).trim(), unquoteYaml(item.slice(eqIdx + 1)), pt.lineNo);
@@ -260,8 +259,10 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         }
         const inlineMap = parseFlowMap(pkv.val);
         if (inlineMap) {
-          for (const [k, v] of Object.entries(inlineMap)) {
-            checkEnvEntry(k, unquoteYaml(v), pt.lineNo);
+          const keys = Object.keys(inlineMap);
+          for (let ei = 0; ei < keys.length; ei++) {
+            const k = keys[ei];
+            checkEnvEntry(k, unquoteYaml(inlineMap[k]), pt.lineNo);
           }
         }
         for (let e = j + 1; e < pEnd; e++) {
@@ -288,7 +289,7 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
         if (!img.startsWith("$")) {
           const reg = extractRegistry(img);
           const hasDigest = DIGEST64_RE.test(img);
-          const hasLatestOrNoTag = /:latest$/i.test(img) || (!hasDigest && !/:[^/]+$/.test(img));
+          const hasLatestOrNoTag = /:latest$/i.test(img) || (!hasDigest && !hasImageTag(img));
           inventory.images.push({ image: img, registry: reg, pinned: hasDigest, file: relPath, line: pt.lineNo, source: "compose" });
           if (hasLatestOrNoTag) {
             pushFinding({
@@ -305,11 +306,22 @@ function scanCompose(content, relPath, policy, pushFinding, inventory) {
           }
         }
       }
+      // O(N) jump past property block!
+      if (pEnd > j + 1) j = pEnd - 1;
     }
+    // O(N) jump past service block!
+    if (sEnd > i + 1) i = sEnd - 1;
   }
+  void policy;
+}
+
+function scanCompose(content, relPath, policy, pushFinding, inventory) {
+  const tokens = tokenizeLines(content);
+  return scanComposeTokens(tokens, relPath, policy, pushFinding, inventory);
 }
 
 module.exports = {
   scanCompose,
+  scanComposeTokens,
   checkShortPortBinding,
 };

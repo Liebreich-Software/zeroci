@@ -1,26 +1,28 @@
 "use strict";
 
 /**
- * Pure-JS one-click Quick-Fix edit planners for the 3 core GitHub Actions security findings:
+ * Pure-JS O(N) zero-ReDoS one-click Quick-Fix edit planners for the 3 core GitHub Actions security findings:
  *  1) ZC-GHA-004: Add minimal 'permissions:\n  contents: read' (or replace write-all)
  *  2) ZC-GHA-006: Add 'persist-credentials: false' to actions/checkout (full-step scan!)
  *  3) ZC-GHA-003: Move untrusted ${{ github.event.* }} expression out of run: into env:
- *     - Quote-aware (never unquotes "$VAR" when already inside double quotes)
- *     - Handles `- run:` / `- run: |` dash-on-key safely (valid YAML!)
- *     - Scans full step for existing `env:` (before OR after `run:`) to prevent duplicate keys
  */
 const { getIndent, parseKeyVal, tokenizeLines, findBlockEnd } = require("./yamlLite");
+const { findUntrustedExpr } = require("./rulesGha");
 
-const UNTRUSTED_ONE_RE =
-  /\$\{\{\s*(github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|head_commit\.message|commits\[[^\]]+\]\.message|pages\[[^\]]+\]\.page_name)|github\.head_ref)\s*\}\}/i;
+function trimChar(str, code) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === code) start++;
+  while (end > start && str.charCodeAt(end - 1) === code) end--;
+  return str.slice(start, end);
+}
 
 function makeEnvVarName(expr) {
-  const clean = expr
+  const stripped = String(expr || "")
     .replace(/^github\.event\./i, "")
     .replace(/^github\./i, "")
-    .replace(/[^A-Za-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .toUpperCase();
+    .replace(/[^A-Za-z0-9]+/g, "_");
+  const clean = trimChar(stripped, 95).toUpperCase();
   return `UNTRUSTED_${clean || "INPUT"}`;
 }
 
@@ -48,10 +50,8 @@ function detectQuoteContext(line, pos) {
 function replaceExprSafely(rawLine, fullExpr, varName) {
   const pos = rawLine.indexOf(fullExpr);
   if (pos === -1) return rawLine;
-  // Determine shell quote context within the shell text (after `run:` if single-line)
   const colonRun = rawLine.match(/^(\s*(?:-\s+)?run\s*:\s*)/);
   const scanStart = colonRun ? colonRun[1].length : 0;
-  // Unwrap outer YAML single quotes around the scalar value if the entire run value is single-quoted
   const valuePart = rawLine.slice(scanStart);
   const yamlSingleWrapped = valuePart.length >= 2 && valuePart.startsWith("'") && valuePart.endsWith("'");
   const ctx = yamlSingleWrapped
@@ -64,9 +64,6 @@ function replaceExprSafely(rawLine, fullExpr, varName) {
   return rawLine.slice(0, pos) + replacement + rawLine.slice(pos + fullExpr.length);
 }
 
-/**
- * Finds the exact enclosing step bounds (`startIdx`, `endIdx`, `itemIndent`, `bodyIndent`).
- */
 function findStepBounds(tokens, anchorIdx) {
   let startIdx = anchorIdx;
   while (startIdx >= 0) {
@@ -89,7 +86,6 @@ function findStepBounds(tokens, anchorIdx) {
       break;
     }
   }
-  // Detect body indent from first field after the dash line
   let bodyIndent = itemIndent + 2;
   for (let i = startIdx + 1; i < endIdx; i++) {
     const t = tokens[i];
@@ -101,9 +97,6 @@ function findStepBounds(tokens, anchorIdx) {
   return { startIdx, endIdx, itemIndent, bodyIndent };
 }
 
-/**
- * Searches the full step [startIdx..endIdx) for a top-level step key (handles both `- key:` and `  key:`).
- */
 function findStepKey(tokens, bounds, keyName) {
   const startTok = tokens[bounds.startIdx];
   if (startTok && startTok.trimmed.startsWith("-")) {
@@ -143,11 +136,10 @@ function formatFlowMapWithEntry(rawVal, key, valStr) {
   if (!s.startsWith("{") || !s.endsWith("}")) {
     return `{ ${key}: ${safeVal} }`;
   }
-  const inner = s.slice(1, -1).trim();
+  let inner = s.slice(1, -1).trim();
   if (!inner) return `{ ${key}: ${safeVal} }`;
-  // Preserve existing raw entries verbatim (keeps quoted strings like "1" intact)
-  const cleaned = inner.replace(/,\s*$/, "");
-  return `{ ${cleaned}, ${key}: ${safeVal} }`;
+  if (inner.endsWith(",")) inner = inner.slice(0, -1).trimEnd();
+  return `{ ${inner}, ${key}: ${safeVal} }`;
 }
 
 function planPermissionsFix(content, lineNo) {
@@ -256,10 +248,10 @@ function planScriptInjectionFix(content, lineNo) {
   const idx = Math.max(0, Math.min(tokens.length - 1, lineNo - 1));
   const targetTok = tokens[idx];
   const targetRaw = targetTok.raw;
-  const m = UNTRUSTED_ONE_RE.exec(targetRaw);
-  if (!m) return null;
-  const fullExpr = m[0];
-  const varName = makeEnvVarName(m[1]);
+  const hit = findUntrustedExpr(targetRaw);
+  if (!hit) return null;
+  const fullExpr = hit.full;
+  const varName = makeEnvVarName(hit.expr);
   const replacedLine = replaceExprSafely(targetRaw, fullExpr, varName);
 
   const bounds = findStepBounds(tokens, idx);
@@ -267,7 +259,6 @@ function planScriptInjectionFix(content, lineNo) {
   if (!runHit) return null;
   const existingEnv = findStepKey(tokens, bounds, "env");
 
-  // Case 1: Step already has an env: block (anywhere — before OR after run:!) -> merge into it
   if (existingEnv) {
     const eTok = existingEnv.tok;
     const valTrim = existingEnv.kv.val.trim();
@@ -311,13 +302,11 @@ function planScriptInjectionFix(content, lineNo) {
     };
   }
 
-  // Case 2: No env: yet, and `run:` sits directly on the `- run:` dash line!
   if (runHit.onDash) {
     const dashInd = " ".repeat(runHit.tok.indent);
     const keyInd = " ".repeat(runHit.keyIndent);
     const envChild = " ".repeat(runHit.keyIndent + 2);
     if (lineNo === runHit.tok.lineNo) {
-      // Single non-overlapping edit: rewrite `- run: ...` -> `- env:\n    VAR: ...\n  run: ...`
       const afterDash = replacedLine.replace(/^(\s*)-\s+/, "");
       return {
         title: `ZeroCI: Move untrusted expression into env.${varName}`,
@@ -333,7 +322,6 @@ function planScriptInjectionFix(content, lineNo) {
         ],
       };
     }
-    // Multiline `- run: |` where offending expression is on a body line
     const runHeader = runHit.tok.raw.replace(/^(\s*)-\s+/, "");
     return {
       title: `ZeroCI: Move untrusted expression into env.${varName}`,
@@ -357,7 +345,6 @@ function planScriptInjectionFix(content, lineNo) {
     };
   }
 
-  // Case 3: No env: yet, and `run:` is a normal indented step property
   const envInd = " ".repeat(runHit.keyIndent);
   const envChild = " ".repeat(runHit.keyIndent + 2);
   return {
